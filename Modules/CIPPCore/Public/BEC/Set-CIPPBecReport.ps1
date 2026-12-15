@@ -21,6 +21,9 @@ function Set-CIPPBecReport {
         When supplied, serialised to JSON and written to the run's BecResults row (replace).
     .PARAMETER Replace
         Replace the whole run row instead of merging (used when a run is first created).
+    .PARAMETER Kind
+        BEC (the BecReports and BecResults tables) or NHI, a non-human identity investigation (NhiReports and
+        NhiResults).
     .FUNCTIONALITY
         Internal
     #>
@@ -30,11 +33,27 @@ function Set-CIPPBecReport {
         [Parameter(Mandatory = $true)][string]$CaseId,
         [hashtable]$Properties = @{},
         $Results,
-        [switch]$Replace
+        [switch]$Replace,
+        [ValidateSet('BEC', 'NHI')][string]$Kind = 'BEC'
     )
+    $TablePrefix = if ($Kind -eq 'NHI') { 'Nhi' } else { 'Bec' }
+    $Keys = Get-CIPPTenantPartitionKey -TenantFilter $TenantFilter
+    $PartitionKey = $Keys.Primary
+
+    $Table = Get-CIPPTable -TableName "$($TablePrefix)Reports"
+    if (-not $Replace -and $Keys.Tenant.customerId) {
+        $SafeCaseId = $CaseId -replace "'", "''"
+        $Existing = Get-CIPPAzDataTableEntity @Table -Filter "PartitionKey eq '$($PartitionKey -replace "'", "''")' and RowKey eq '$SafeCaseId'" -Property PartitionKey, RowKey | Select-Object -First 1
+        if (-not $Existing) {
+            foreach ($LegacyKey in @($Keys.All | Select-Object -Skip 1)) {
+                $Legacy = Get-CIPPAzDataTableEntity @Table -Filter "PartitionKey eq '$($LegacyKey -replace "'", "''")' and RowKey eq '$SafeCaseId'" -Property PartitionKey, RowKey | Select-Object -First 1
+                if ($Legacy) { $PartitionKey = [string]$Legacy.PartitionKey; break }
+            }
+        }
+    }
 
     $Entity = @{
-        PartitionKey = [string]$TenantFilter
+        PartitionKey = $PartitionKey
         RowKey       = [string]$CaseId
     }
     foreach ($Key in $Properties.Keys) {
@@ -49,18 +68,18 @@ function Set-CIPPBecReport {
     }
 
     if ($PSBoundParameters.ContainsKey('Results') -and $null -ne $Results) {
-        $Json = ConvertTo-Json -InputObject $Results -Depth 15 -Compress
-        $ResultsTable = Get-CIPPTable -TableName 'BecResults'
+        $Json = [CIPP.CippJson]::ToJson($Results, 15)
+        if ($null -eq $Json) { throw "BEC results for $CaseId hold a value that cannot be written as JSON" }
+        $ResultsTable = Get-CIPPTable -TableName "$($TablePrefix)Results"
         if ($PSCmdlet.ShouldProcess("$TenantFilter/$CaseId", 'Write BEC results row')) {
             Add-CIPPAzDataTableEntity @ResultsTable -Entity @{
-                PartitionKey = [string]$TenantFilter
+                PartitionKey = $PartitionKey
                 RowKey       = [string]$CaseId
                 Results      = $Json
             } -Force
         }
     }
 
-    $Table = Get-CIPPTable -TableName 'BecReports'
     if ($PSCmdlet.ShouldProcess("$TenantFilter/$CaseId", 'Write BEC run row')) {
         if ($Replace) {
             Add-CIPPAzDataTableEntity @Table -Entity $Entity -Force

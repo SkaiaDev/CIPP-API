@@ -1,6 +1,7 @@
 # Pester tests for Update-CIPPSAMCertificate reconcile / renew / drift / bootstrap
 
 BeforeAll {
+    $script:SavedAppId = $env:ApplicationID
     $RepoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     $UpdatePath = Join-Path $RepoRoot 'Modules/CIPPCore/Public/Update-CIPPSAMCertificate.ps1'
     $NewCertPath = Join-Path $RepoRoot 'Modules/CIPPCore/Public/New-CIPPSAMCertificate.ps1'
@@ -13,6 +14,7 @@ BeforeAll {
     function New-CIPPSAMCertificate { }
     function Set-CIPPSAMCertificate { }
     function Update-AppManagementPolicy { }
+    function Update-CIPPSAMCertificateEnvCache { param($Name, $PfxBase64) }
     function Write-LogMessage { }
     function Get-CippException { param($Exception) @{ message = $Exception.Exception.Message } }
 
@@ -75,6 +77,7 @@ Describe 'Update-CIPPSAMCertificate' {
 
         Mock -CommandName Update-AppManagementPolicy -MockWith { @{ PolicyAction = $null } }
         Mock -CommandName Write-LogMessage -MockWith { }
+        Mock -CommandName Update-CIPPSAMCertificateEnvCache -MockWith { }
         Mock -CommandName New-GraphPOSTRequest -MockWith {
             param($type, $uri, $Body)
             $script:PatchBodies.Add([string]$Body)
@@ -199,6 +202,9 @@ Describe 'Update-CIPPSAMCertificate' {
         $Keys = @($Parsed.keyCredentials)
         $Keys.Count | Should -Be 2
         ($Keys | Where-Object { $_.key -eq $script:CurrentCert.PublicKeyBase64 }).Count | Should -Be 1
+        Should -Invoke Update-CIPPSAMCertificateEnvCache -Times 1 -Exactly -ParameterFilter {
+            $Name -eq 'SAMCertificate' -and $PfxBase64 -eq $script:CurrentCert.PfxBase64
+        }
     }
 
     It 'mints on near expiry and keeps previous current plus new' {
@@ -323,4 +329,8 @@ Describe 'Update-CIPPSAMCertificate' {
         $script:MintCalled | Should -BeFalse
         $script:PatchBodies.Count | Should -Be 0
     }
+}
+
+AfterAll {
+    $env:ApplicationID = $script:SavedAppId
 }

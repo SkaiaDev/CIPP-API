@@ -3,6 +3,9 @@
 # creation is refused with a pointer to Preferences. Other channels and enrolled users pass.
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot '../../Modules/CIPPCore/Public/ConvertTo-CIPPODataFilterValue.ps1')
+    # Outside a request, as background callers run.
+    function Get-CippRequestAllowedPermissions { }
     $RepoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     $FunctionPath = Get-ChildItem -Path (Join-Path $RepoRoot 'Modules') -Recurse -Filter 'Add-CIPPScheduledTask.ps1' -File |
         Select-Object -First 1 -ExpandProperty FullName
@@ -12,6 +15,7 @@ BeforeAll {
     function Add-CIPPAzDataTableEntity { param($Context, $Entity, [switch]$Force) }
     function Add-CippQueueMessage { param($Cmdlet, $Parameters) }
     function Get-CIPPSchedulerBlockedCommands { }
+    function Resolve-CIPPCommand { param($Name) }
     function Get-NormalizedError { param($Message) }
     function Write-LogMessage { param($headers, $API, $message, $Sev, $Tenant) }
 
@@ -40,8 +44,8 @@ Describe 'Add-CIPPScheduledTask Push enrolment guard' {
         Mock Get-CIPPSchedulerBlockedCommands { @() }
         Mock Get-NormalizedError { $Message }
         Mock Write-LogMessage { }
-        Mock Get-Command -ParameterFilter { $Name -eq 'Get-CIPPLicenseOverview' } -MockWith {
-            [pscustomobject]@{ Name = 'Get-CIPPLicenseOverview'; Module = 'CIPPCore'; Parameters = @{ TenantFilter = 1 } }
+        Mock Resolve-CIPPCommand -ParameterFilter { $Name -eq 'Get-CIPPLicenseOverview' } -MockWith {
+            [pscustomobject]@{ Name = 'Get-CIPPLicenseOverview'; ModuleName = 'CIPPCore' }
         }
     }
 

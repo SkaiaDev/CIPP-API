@@ -35,8 +35,14 @@ function Initialize-CippRequestContext {
     if (-not $script:CippAllowedGroupsStorage) {
         $script:CippAllowedGroupsStorage = [System.Threading.AsyncLocal[object]]::new()
     }
+    if (-not $script:CippGroupsVisibleByTenantStorage) {
+        $script:CippGroupsVisibleByTenantStorage = [System.Threading.AsyncLocal[object]]::new()
+    }
     if (-not $script:CippUserRolesStorage) {
         $script:CippUserRolesStorage = [System.Threading.AsyncLocal[hashtable]]::new()
+    }
+    if (-not $script:CippAllowedPermissionsStorage) {
+        $script:CippAllowedPermissionsStorage = [System.Threading.AsyncLocal[object]]::new()
     }
 
     # Clear anything inherited from an earlier invocation on this worker. Consumers treat a null
@@ -46,5 +52,12 @@ function Initialize-CippRequestContext {
     $script:CippInvocationIdStorage.Value = $null
     $script:CippAllowedTenantsStorage.Value = $null
     $script:CippAllowedGroupsStorage.Value = $null
+    $script:CippGroupsVisibleByTenantStorage.Value = $null
     $script:CippUserRolesStorage.Value = @{}
+    $script:CippAllowedPermissionsStorage.Value = $null
+    if ($script:CippScheduledTaskTenantStorage) { $script:CippScheduledTaskTenantStorage.Value = $null }
+    $script:CippRealtimeUser = $null
+    $script:CippApiClientMemo = $null
+    $script:CippAuthorisedTenantMemo = $null
+    $script:CIPPVariableMemo = $null
 }

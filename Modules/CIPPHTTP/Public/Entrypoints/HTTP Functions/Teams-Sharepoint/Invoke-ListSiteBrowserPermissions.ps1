@@ -21,13 +21,6 @@ function Invoke-ListSiteBrowserPermissions {
     $SiteId = $Request.Query.SiteId ?? $Request.Body.SiteId
     $ListId = $Request.Query.ListId ?? $Request.Body.ListId
 
-    function Test-SPGuestPrincipal {
-        param($Principal)
-        [bool]$Principal.IsShareByEmailGuestUser -or
-        [bool]$Principal.IsEmailAuthenticationGuestUser -or
-        ($Principal.LoginName -match '(?i)#ext#|urn%3aspo%3aguest')
-    }
-
     function ConvertTo-PrincipalTypeName {
         param($PrincipalType)
         switch ($PrincipalType) {
@@ -50,7 +43,7 @@ function Invoke-ListSiteBrowserPermissions {
             userPrincipalName = if ($Member.PrincipalType -eq 1 -and $Member.LoginName) { ($Member.LoginName -split '\|')[-1] } else { $null }
             principalType     = ConvertTo-PrincipalTypeName -PrincipalType $Member.PrincipalType
             principalTypeId   = $Member.PrincipalType
-            isGuest           = (Test-SPGuestPrincipal $Member)
+            isGuest           = (Test-CIPPSharePointGuestUser -User $Member)
             isSiteAdmin       = [bool]$Member.IsSiteAdmin
         }
     }
@@ -381,12 +374,12 @@ function Invoke-ListSiteBrowserPermissions {
             collectedAt            = (Get-Date).ToUniversalTime().ToString('o')
         }
 
-        $StatusCode = [HttpStatusCode]::OK
+        $StatusCode = if ($Errors.Count -gt 0) { [HttpStatusCode]::MultiStatus } else { [HttpStatusCode]::OK }
     } catch {
         $ErrorMessage = Get-CippException -Exception $_
         $Body = "Failed to list site browser permissions: $($ErrorMessage.NormalizedError)"
         Write-LogMessage -Headers $Request.Headers -API $APIName -tenant $TenantFilter -message $Body -sev Error -LogData $ErrorMessage
-        $StatusCode = [HttpStatusCode]::BadRequest
+        $StatusCode = Get-CippErrorStatusCode -ErrorRecord $_
     }
 
     return ([HttpResponseContext]@{

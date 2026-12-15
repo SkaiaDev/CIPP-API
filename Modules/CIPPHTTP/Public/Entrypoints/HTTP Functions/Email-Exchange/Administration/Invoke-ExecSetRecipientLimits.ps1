@@ -10,7 +10,6 @@ function Invoke-ExecSetRecipientLimits {
 
     $APIName = $Request.Params.CIPPEndpoint
     $Headers = $Request.Headers
-    Write-LogMessage -Headers $Headers -API $APIName -tenant $TenantFilter -message 'Accessed this API' -Sev 'Debug'
 
     # Interact with the query or body of the request
     $TenantFilter = $Request.Body.tenantFilter
@@ -33,12 +32,12 @@ function Invoke-ExecSetRecipientLimits {
         $null = New-ExoRequest @ExoRequest
         $Results = "Recipient limit for $UserPrincipalName has been set to $recipientLimit"
 
-        Write-LogMessage -API $APIName -tenant $TenantFilter -message $Results -sev Info
+        Write-LogMessage -headers $Headers -API $APIName -tenant $TenantFilter -message $Results -sev Info
         $StatusCode = [HttpStatusCode]::OK
     } catch {
         $ErrorMessage = Get-CippException -Exception $_
         $Results = "Could not set recipient limit for $UserPrincipalName to $recipientLimit. Error: $($ErrorMessage.NormalizedError)"
-        Write-LogMessage -API $APIName -tenant $TenantFilter -message $Results -sev Error -LogData $ErrorMessage
+        Write-LogMessage -headers $Headers -API $APIName -tenant $TenantFilter -message $Results -sev Error -LogData $ErrorMessage
         $StatusCode = [HttpStatusCode]::InternalServerError
     }
 

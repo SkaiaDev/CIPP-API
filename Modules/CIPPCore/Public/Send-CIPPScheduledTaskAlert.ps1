@@ -17,6 +17,9 @@ function Send-CIPPScheduledTaskAlert {
 
     .PARAMETER TaskType
         The type of task (default: 'Scheduled Task')
+
+    .FUNCTIONALITY
+        Internal
     #>
     [CmdletBinding()]
     param(
@@ -95,17 +98,20 @@ function Send-CIPPScheduledTaskAlert {
         try {
             $EncodedCmdlet = [System.Web.HttpUtility]::UrlEncode($CmdletName)
             $EncodedTenant = [System.Web.HttpUtility]::UrlEncode($Tenant)
-            $SnoozeLinksHtml = @'
+            $SnoozeLinksHtml = [System.Collections.Generic.List[string]]::new()
+            $SnoozeLinksHtml.Add(@'
 <div style="margin:20px 0;padding:20px;border-left:4px solid #ff9800;">
 <h4 style="margin-top:0;color:#ff9800;">Snooze Individual Alerts</h4>
 <p style="margin:0 0 12px;font-size:13px;">Click a button to snooze that specific alert item. You will need to be signed in to CIPP.</p>
-'@
+'@)
             foreach ($ResultItem in $Items) {
                 $HashResult = Get-AlertContentHash -AlertItem $ResultItem
                 $ItemPreview = [System.Web.HttpUtility]::HtmlEncode($HashResult.ContentPreview)
-                $EncodedData = [System.Web.HttpUtility]::UrlEncode(($ResultItem | ConvertTo-Json -Compress -Depth 5))
+                # The snooze hashes only the key field, so the link carries just that rather than the whole item
+                $LinkItem = if ($HashResult.KeyField) { @{ $HashResult.KeyField = $ResultItem.($HashResult.KeyField) } } else { $ResultItem }
+                $EncodedData = [System.Web.HttpUtility]::UrlEncode(($LinkItem | ConvertTo-Json -Compress -Depth 5))
                 $BaseLink = "${CIPPURL}/cipp/snooze-alert?cmdlet=${EncodedCmdlet}&tenant=${EncodedTenant}&data=${EncodedData}"
-                $SnoozeLinksHtml += @"
+                $SnoozeLinksHtml.Add(@"
 <table cellpadding="0" cellspacing="0" border="0" width="100%" style="margin-bottom:12px;border-bottom:1px solid #e0e0e0;padding-bottom:12px;">
 <tr><td style="font-size:13px;padding:0 0 8px 0;font-weight:600;">$ItemPreview</td></tr>
 <tr><td style="padding:0;">
@@ -117,9 +123,10 @@ function Send-CIPPScheduledTaskAlert {
 </tr></table>
 </td></tr>
 </table>
-"@
+"@)
             }
-            return "$SnoozeLinksHtml</div>"
+            $SnoozeLinksHtml.Add('</div>')
+            return $SnoozeLinksHtml -join ''
         } catch {
             Write-Information "Failed to generate snooze links: $($_.Exception.Message)"
             return ''
@@ -131,6 +138,30 @@ function Send-CIPPScheduledTaskAlert {
 
     try {
         Write-Information "Sending post-execution alerts for task $($TaskInfo.Name)"
+
+        # The severity this notification goes out with: the configured one, raised by how often the alert
+        # has notified for this tenant inside its escalation window. This run's history row is already written.
+        $Severity = [string]$TaskInfo.Severity
+        $Occurrences = 0
+        if ($Severity -and $TaskInfo.SeverityEscalation) {
+            try {
+                $WindowHours = [double]($TaskInfo.SeverityEscalation | ConvertFrom-Json).WindowHours
+                $Cutoff = [datetime]::UtcNow.AddHours(-$WindowHours)
+                $CutoffUnix = [datetimeoffset]::new($Cutoff).ToUnixTimeSeconds()
+                $HistoryTable = Get-CIPPTable -tablename 'AlertRunHistory'
+                $SafeTask = ConvertTo-CIPPODataFilterValue -Value ([string]$TaskInfo.RowKey) -Type String
+                $SafeHistoryTenant = ConvertTo-CIPPODataFilterValue -Value $TenantFilter -Type String
+                # ponytail: reads the run rows of every day partition in the window; keep a per-alert counter row if this shows in traces
+                $HistoryFilter = "PartitionKey ge '$($Cutoff.ToString('yyyyMMdd'))' and PartitionKey lt 'A' and TaskId eq '$SafeTask' and Tenant eq '$SafeHistoryTenant'"
+                $Runs = Get-CIPPAzDataTableEntity @HistoryTable -Filter $HistoryFilter -Property ExecutedTime, New, Reopened, Continuing
+                $Notified = @($Runs | Where-Object { [int64]$_.ExecutedTime -ge $CutoffUnix -and (([int]$_.New + [int]$_.Reopened) -gt 0 -or ($TaskInfo.AlertReNotify -eq $true -and [int]$_.Continuing -gt 0)) })
+                $Occurrences = [Math]::Max(1, $Notified.Count)
+                $Severity = Get-CIPPAlertSeverity -Severity $Severity -Escalation $TaskInfo.SeverityEscalation -Occurrences $Occurrences
+                Write-Information "Alert severity for $($TaskInfo.Name) / $TenantFilter is $Severity after $Occurrences occurrence(s) in $WindowHours hour(s)"
+            } catch {
+                Write-Information "Could not work out the escalated severity for $($TaskInfo.Name): $($_.Exception.Message)"
+            }
+        }
 
         # Use attachments from parameter, or extract from structured results as fallback
         $TaskAttachments = $Attachments
@@ -152,8 +183,13 @@ function Send-CIPPScheduledTaskAlert {
         # Scripted alerts store Name as "{tenant labels}: {subject}". That list must not appear in
         # per-tenant PSA/email bodies - Tenant is already on the next line. Prefer CustomSubject,
         # else strip the leading scope for Alert deliveries, else keep the full Name.
-        $DisplayTitle = if (![string]::IsNullOrWhiteSpace($TaskInfo.CustomSubject)) {
-            [string]$TaskInfo.CustomSubject
+        $CustomSubject = [string]$TaskInfo.CustomSubject
+        if ($CustomSubject -match '%') {
+            $SubjectResultCount = if ($Results -is [array]) { $Results.Count } else { 1 }
+            $CustomSubject = Get-CIPPTextReplacement -Text ($CustomSubject -replace '%resultcount%', "$SubjectResultCount") -TenantFilter $TenantFilter
+        }
+        $DisplayTitle = if (![string]::IsNullOrWhiteSpace($CustomSubject)) {
+            $CustomSubject
         } elseif ($TaskType -eq 'Alert' -and "$($TaskInfo.Name)" -match '^[^:]+:\s*(.+)$') {
             $Matches[1].Trim()
         } else {
@@ -161,7 +197,9 @@ function Send-CIPPScheduledTaskAlert {
         }
         $EncodedTaskName = [System.Web.HttpUtility]::HtmlEncode($DisplayTitle)
         $EncodedTenantName = [System.Web.HttpUtility]::HtmlEncode($TenantFilter)
-        $AlertHeader = "<div style=`"margin:0 0 14px;`"><p style=`"margin:0 0 2px;font-size:15px;font-weight:600;`">$EncodedTaskName</p><p style=`"margin:0;font-size:13px;opacity:0.75;`">Tenant: <strong>$EncodedTenantName</strong></p></div>"
+        $EscalatedHtml = if ($Severity -and $Severity -ne [string]$TaskInfo.Severity) { " (raised from $([System.Web.HttpUtility]::HtmlEncode([string]$TaskInfo.Severity)) after $Occurrences occurrences)" } else { '' }
+        $SeverityHtml = if ($Severity) { "<p style=`"margin:2px 0 0;font-size:13px;opacity:0.75;`">Severity: <strong>$([System.Web.HttpUtility]::HtmlEncode($Severity))</strong>$EscalatedHtml</p>" } else { '' }
+        $AlertHeader = "<div style=`"margin:0 0 14px;`"><p style=`"margin:0 0 2px;font-size:15px;font-weight:600;`">$EncodedTaskName</p><p style=`"margin:0;font-size:13px;opacity:0.75;`">Tenant: <strong>$EncodedTenantName</strong></p>$SeverityHtml</div>"
         # Commands that also serve an HTTP caller return a single row carrying the result lines plus
         # the extras that caller needs - New-CIPPUserTask hands back Results alongside Username,
         # Password, CopyFrom and the whole Graph user object. Rendered as one row that becomes a
@@ -185,10 +223,11 @@ function Send-CIPPScheduledTaskAlert {
         } else {
             $Results | ForEach-Object { ConvertTo-AlertDisplayRow -Row $_ } | ConvertTo-Html -Fragment
         }
-        $HTML = $FinalResults -replace '\[\[BR\]\]', '<br />' -replace '<table>', "$AlertHeader $TableDesign<table class=adaptiveTable>" | Out-String
+        $TableHtml = $FinalResults -replace '\[\[BR\]\]', '<br />' -replace '<table>', "$AlertHeader $TableDesign<table class=adaptiveTable>" | Out-String
 
         # Everything the envelope carried besides the result lines, as field/value rows below the
         # table rather than as extra columns beside it.
+        $ExtraBlock = ''
         if ($EnvelopeRow) {
             $ExtraRows = foreach ($Prop in $EnvelopeRow.PSObject.Properties) {
                 if ($Prop.Name -eq 'Results') { continue }
@@ -197,26 +236,27 @@ function Send-CIPPScheduledTaskAlert {
             if ($ExtraRows) {
                 $ExtraHtml = @($ExtraRows) | ConvertTo-Html -Fragment
                 $ExtraHtml = $ExtraHtml -replace '\[\[BR\]\]', '<br />' -replace '<table>', '<table class=adaptiveTable>' | Out-String
-                $HTML += "<p style=`"margin:16px 0 4px;font-size:13px;font-weight:600;opacity:0.75;`">Additional detail</p>$ExtraHtml"
+                $ExtraBlock = "<p style=`"margin:16px 0 4px;font-size:13px;font-weight:600;opacity:0.75;`">Additional detail</p>$ExtraHtml"
             }
         }
 
         # For alert tasks, add per-row snooze links. The resolved URL is kept in scope so the
         # per-user PSA split below can build the same block from each user's own rows.
         $SnoozeCIPPURL = $null
+        $SnoozeHtml = ''
         if ($TaskType -eq 'Alert' -and $Results -is [array] -and $Results.Count -gt 0 -and $Results[0] -isnot [string]) {
             try {
                 $CippConfigTable = Get-CippTable -tablename Config
                 $CippConfig = Get-CIPPAzDataTableEntity @CippConfigTable -Filter "PartitionKey eq 'InstanceProperties' and RowKey eq 'CIPPURL'"
                 $SnoozeCIPPURL = if ($CippConfig.Value) { 'https://{0}' -f $CippConfig.Value } else { $null }
-                $HTML += Get-AlertSnoozeLinksHtml -Rows $Results -CIPPURL $SnoozeCIPPURL -CmdletName $TaskInfo.Command -Tenant $TenantFilter
+                $SnoozeHtml = Get-AlertSnoozeLinksHtml -Rows $Results -CIPPURL $SnoozeCIPPURL -CmdletName $TaskInfo.Command -Tenant $TenantFilter
             } catch {
                 Write-Information "Failed to resolve CIPP URL for snooze links: $($_.Exception.Message)"
             }
         }
 
-        # Add alert comment if available. Held separately as well as appended to $HTML so the
-        # per-user PSA split can re-attach it to each rebuilt ticket body.
+        # Add alert comment if available. Held separately so the per-user PSA split can re-attach
+        # it to each rebuilt ticket body.
         $AlertCommentHtml = ''
         if ($TaskInfo.AlertComment) {
             $AlertComment = $TaskInfo.AlertComment
@@ -229,19 +269,20 @@ function Send-CIPPScheduledTaskAlert {
 
             # Replace other variables
             $AlertComment = Get-CIPPTextReplacement -Text $AlertComment -TenantFilter $TenantFilter
+            $AlertComment = $AlertComment -replace '(?<![="''>])(https?://[^\s<"'']*[^\s<"''.,;:!?)])', '<a href="$1">$1</a>' -replace '\r?\n', '<br>'
             $AlertCommentHtml = "<div style='background-color: transparent; border-left: 4px solid #007bff; padding: 15px; margin: 15px 0;'><h4 style='margin-top: 0; color: #007bff;'>Alert Information</h4><p style='margin-bottom: 0;'>$AlertComment</p></div>"
-            $HTML += $AlertCommentHtml
         }
+        $HTML = -join ($TableHtml, $ExtraBlock, $SnoozeHtml, $AlertCommentHtml)
 
         # Build title — honor CustomSubject if set on the task row, otherwise use DisplayTitle
         # so multi-tenant alert Names do not leak other client labels into the ticket subject.
-        $title = if (![string]::IsNullOrWhiteSpace($TaskInfo.CustomSubject)) {
-            "$($TaskInfo.CustomSubject) - $TenantFilter"
+        $title = if (![string]::IsNullOrWhiteSpace($CustomSubject)) {
+            "$CustomSubject - $TenantFilter"
         } else {
             "$TaskType - $TenantFilter - $DisplayTitle"
         }
         if ($TaskInfo.Reference) {
-            $title += " - Reference: $($TaskInfo.Reference)"
+            $title = "$title - Reference: $($TaskInfo.Reference)"
         }
 
         Write-Information 'Scheduler: Sending the results to configured targets.'
@@ -261,12 +302,18 @@ function Send-CIPPScheduledTaskAlert {
             '*psa*' {
                 $PsaSplitSent = $false
                 $TaskAffectedUser = $null
+                $TaskAffectedDevice = $null
                 # Per-task PSA ticket priority (configured on the alert) overrides the global
                 # HaloPSA.DefaultPriority. Empty on tasks saved before this field existed, in which
                 # case New-HaloPSATicket falls back to the integration default. Read here rather
                 # than inside the try so the consolidated fallback path below can use it even when
                 # the affected-user resolution throws.
                 $TaskPsaPriority = $TaskInfo.PsaTicketPriority
+                # An escalation step the alert has reached can raise the ticket priority too.
+                if ($Occurrences) {
+                    $EscalatedPsaPriority = Get-CIPPAlertSeverity -Escalation $TaskInfo.SeverityEscalation -Occurrences $Occurrences -PsaTicketPriority
+                    if ($EscalatedPsaPriority) { $TaskPsaPriority = $EscalatedPsaPriority }
+                }
                 # A task can name the ticket the work came from, either explicitly (PsaTicketId, set
                 # from the ticket box on the wizards) or inside its free-text reference. Both travel
                 # with the alert so a PSA that recognises them can add the result to that ticket
@@ -274,12 +321,18 @@ function Send-CIPPScheduledTaskAlert {
                 # below carries them, so a split task's per-user notes land on the same ticket.
                 $PsaReference = $TaskInfo.Reference
                 $PsaTicketId = $TaskInfo.PsaTicketId
+                # Consolidate on the task's identity rather than the visible title, so rewording
+                # the title does not open a second ticket for the same task.
+                $PsaTaskKey = if ($TaskInfo.RowKey) { $TaskInfo.RowKey } else { $TaskInfo.Name }
+                $PsaConsolidationKey = if ($PsaTaskKey) { "$TenantFilter|$PsaTaskKey" } else { $null }
                 try {
                     $ExtConfigTable = Get-CIPPTable -TableName Extensionsconfig
                     $ExtConfig = (Get-CIPPAzDataTableEntity @ExtConfigTable).config | ConvertFrom-Json -ErrorAction SilentlyContinue
                     $HaloConfig = $ExtConfig.HaloPSA
+                    $NinjaConfig = $ExtConfig.NinjaOne
+                    $PsaLinkingAvailable = ($HaloConfig -and $HaloConfig.Enabled) -or ($NinjaConfig.Enabled -and $NinjaConfig.TicketingEnabled)
 
-                    if ($HaloConfig -and $HaloConfig.Enabled) {
+                    if ($PsaLinkingAvailable) {
                         # Resolve an affected user from the scheduled task's own parameters first.
                         # User-targeted tasks (Edit user, license changes, sign-in state) carry the
                         # user in Parameters while their results often have no UPN column. A UPN-like
@@ -325,6 +378,30 @@ function Send-CIPPScheduledTaskAlert {
                             }
                         }
 
+                        # Device-targeted tasks carry the Intune managed device id (GUID/DeviceId, or
+                        # DeviceFilter on New-CIPPDeviceAction) or the Entra device id (Device on the LAPS
+                        # and recovery key commands), sometimes with a serial or name.
+                        $DeviceIntuneId = $null
+                        $DeviceEntraId = $null
+                        foreach ($DeviceKey in @('GUID', 'DeviceId', 'ManagedDeviceId', 'DeviceID', 'DeviceFilter', 'Device')) {
+                            $DeviceValue = $TaskParameters.$DeviceKey
+                            if ($DeviceValue -isnot [string] -and $null -ne $DeviceValue.value -and $DeviceValue.value -is [string]) { $DeviceValue = $DeviceValue.value }
+                            if ($DeviceValue -is [string] -and $DeviceValue -match $GuidPattern) {
+                                if ($DeviceKey -eq 'Device') { $DeviceEntraId = $DeviceValue } else { $DeviceIntuneId = $DeviceValue }
+                                break
+                            }
+                        }
+                        $DeviceSerial = @('SerialNumber', 'serialNumber') | ForEach-Object { $TaskParameters.$_ } | Where-Object { $_ -is [string] -and -not [string]::IsNullOrWhiteSpace($_) -and $_ -notmatch '%' } | Select-Object -First 1
+                        $DeviceName = @('DeviceName', 'deviceName') | ForEach-Object { $TaskParameters.$_ } | Where-Object { $_ -is [string] -and -not [string]::IsNullOrWhiteSpace($_) -and $_ -notmatch '%' } | Select-Object -First 1
+                        if ($DeviceIntuneId -or $DeviceEntraId -or $DeviceSerial) {
+                            $TaskAffectedDevice = [pscustomobject]@{
+                                IntuneId      = $DeviceIntuneId
+                                EntraDeviceId = $DeviceEntraId
+                                SerialNumber  = $DeviceSerial
+                                DisplayName   = $DeviceName
+                            }
+                        }
+
                         # Per-task PsaTicketStrategy (configured on the task) overrides the global
                         # HaloPSA.LinkTicketsToUsers toggle. Lets MSPs decide on a per-task basis
                         # whether a wide result set (e.g. "users without MFA") should produce one
@@ -333,7 +410,7 @@ function Send-CIPPScheduledTaskAlert {
                         $ShouldSplit = switch ($TaskStrategy) {
                             'split' { $true }
                             'consolidated' { $false }
-                            default { [bool]$HaloConfig.LinkTicketsToUsers }
+                            default { [bool]($HaloConfig.LinkTicketsToUsers -or $NinjaConfig.LinkTicketsToUsers) }
                         }
 
                         if ($ShouldSplit -and $Results -is [array] -and $Results.Count -gt 0 -and $Results[0] -isnot [string]) {
@@ -353,17 +430,18 @@ function Send-CIPPScheduledTaskAlert {
                                     # This path rebuilds the body from the grouped rows instead of using
                                     # $HTML, so everything appended to $HTML after the table - the snooze
                                     # buttons and the alert comment
-                                    $GroupBody = $GroupHTMLFragment -replace '\[\[BR\]\]', '<br />' -replace '<table>', "$AlertHeader $TableDesign<table class=adaptiveTable>" | Out-String
-                                    $GroupBody += Get-AlertSnoozeLinksHtml -Rows $Group.Group -CIPPURL $SnoozeCIPPURL -CmdletName $TaskInfo.Command -Tenant $TenantFilter
-                                    $GroupBody += $AlertCommentHtml
-                                    $GroupHTML = ConvertTo-PSAHtml -Html $GroupBody
+                                    $GroupTable = $GroupHTMLFragment -replace '\[\[BR\]\]', '<br />' -replace '<table>', "$AlertHeader $TableDesign<table class=adaptiveTable>" | Out-String
+                                    $GroupSnooze = Get-AlertSnoozeLinksHtml -Rows $Group.Group -CIPPURL $SnoozeCIPPURL -CmdletName $TaskInfo.Command -Tenant $TenantFilter
+                                    $GroupHTML = ConvertTo-PSAHtml -Html (-join ($GroupTable, $GroupSnooze, $AlertCommentHtml))
 
                                     if ([string]::IsNullOrWhiteSpace($GroupKey)) {
                                         # Rows without a usable user identifier - fall back to the
                                         # task-level affected user if one was resolved.
-                                        $GroupParams = @{ Type = 'psa'; Title = $title; HTMLContent = $GroupHTML; TenantFilter = $TenantFilter; PSAReference = $PsaReference; PSATicketId = $PsaTicketId }
+                                        $GroupParams = @{ Type = 'psa'; Title = $title; HTMLContent = $GroupHTML; TenantFilter = $TenantFilter; PSAReference = $PsaReference; PSATicketId = $PsaTicketId; PSAConsolidationKey = $PsaConsolidationKey }
                                         if ($TaskAffectedUser) { $GroupParams.AffectedUser = $TaskAffectedUser }
-                                        if ($TaskPsaPriority) { $GroupParams.PsaTicketPriority = $TaskPsaPriority }
+                                        if ($TaskAffectedDevice) { $GroupParams.AffectedDevice = $TaskAffectedDevice }
+                                        if ($TaskPsaPriority) { $GroupParams.PsaTicketPriority = $TaskPsaPriority; $GroupParams.PsaPriorityEscalated = [bool]$EscalatedPsaPriority }
+                                        if ($Severity) { $GroupParams.Severity = $Severity }
                                         $Outcomes.Add([pscustomobject]@{ Channel = 'PSA'; Result = [string]((Send-CIPPAlert @GroupParams) -join ' ') })
                                     } else {
                                         $GroupDisplayName = if ($DisplayField) { $Group.Group[0].$DisplayField } else { $null }
@@ -373,8 +451,10 @@ function Send-CIPPScheduledTaskAlert {
                                             UPN         = $GroupKey
                                             DisplayName = $GroupDisplayName
                                         }
-                                        $UserParams = @{ Type = 'psa'; Title = $UserTitle; HTMLContent = $GroupHTML; TenantFilter = $TenantFilter; AffectedUser = $AffectedUser; PSAReference = $PsaReference; PSATicketId = $PsaTicketId }
-                                        if ($TaskPsaPriority) { $UserParams.PsaTicketPriority = $TaskPsaPriority }
+                                        $UserParams = @{ Type = 'psa'; Title = $UserTitle; HTMLContent = $GroupHTML; TenantFilter = $TenantFilter; AffectedUser = $AffectedUser; PSAReference = $PsaReference; PSATicketId = $PsaTicketId; PSAConsolidationKey = $(if ($PsaConsolidationKey) { "$PsaConsolidationKey|$GroupKey" }) }
+                                        if ($TaskPsaPriority) { $UserParams.PsaTicketPriority = $TaskPsaPriority; $UserParams.PsaPriorityEscalated = [bool]$EscalatedPsaPriority }
+                                        if ($Severity) { $UserParams.Severity = $Severity }
+                                        if ($TaskAffectedDevice) { $UserParams.AffectedDevice = $TaskAffectedDevice }
                                         $Outcomes.Add([pscustomobject]@{ Channel = 'PSA'; Result = [string]((Send-CIPPAlert @UserParams) -join ' ') })
                                     }
                                 }
@@ -387,9 +467,11 @@ function Send-CIPPScheduledTaskAlert {
                 }
 
                 if (-not $PsaSplitSent) {
-                    $PsaParams = @{ Type = 'psa'; Title = $title; HTMLContent = (ConvertTo-PSAHtml -Html $HTML); TenantFilter = $TenantFilter; PSAReference = $PsaReference; PSATicketId = $PsaTicketId }
+                    $PsaParams = @{ Type = 'psa'; Title = $title; HTMLContent = (ConvertTo-PSAHtml -Html $HTML); TenantFilter = $TenantFilter; PSAReference = $PsaReference; PSATicketId = $PsaTicketId; PSAConsolidationKey = $PsaConsolidationKey }
                     if ($TaskAffectedUser) { $PsaParams.AffectedUser = $TaskAffectedUser }
-                    if ($TaskPsaPriority) { $PsaParams.PsaTicketPriority = $TaskPsaPriority }
+                    if ($TaskAffectedDevice) { $PsaParams.AffectedDevice = $TaskAffectedDevice }
+                    if ($TaskPsaPriority) { $PsaParams.PsaTicketPriority = $TaskPsaPriority; $PsaParams.PsaPriorityEscalated = [bool]$EscalatedPsaPriority }
+                    if ($Severity) { $PsaParams.Severity = $Severity }
                     $Outcomes.Add([pscustomobject]@{ Channel = 'PSA'; Result = [string]((Send-CIPPAlert @PsaParams) -join ' ') })
                 }
             }
@@ -469,6 +551,8 @@ function Send-CIPPScheduledTaskAlert {
                         results       = $Results
                         alertComment  = $TaskInfo.AlertComment
                     }
+                    if ($Severity) { $obj | Add-Member -NotePropertyName 'severity' -NotePropertyValue $Severity }
+                    if ($Occurrences) { $obj | Add-Member -NotePropertyMembers @{ configuredSeverity = [string]$TaskInfo.Severity; occurrences = $Occurrences } }
                     if ($SnoozeInfo) { $obj | Add-Member -NotePropertyName 'snooze' -NotePropertyValue $SnoozeInfo }
                     $obj
                 } else {
@@ -479,6 +563,7 @@ function Send-CIPPScheduledTaskAlert {
                         Results      = $Results
                         AlertComment = $TaskInfo.AlertComment
                     }
+                    if ($Occurrences) { $obj | Add-Member -NotePropertyMembers @{ Severity = $Severity; Occurrences = $Occurrences } }
                     if ($SnoozeInfo) { $obj | Add-Member -NotePropertyName 'Snooze' -NotePropertyValue $SnoozeInfo }
                     $obj
                 }

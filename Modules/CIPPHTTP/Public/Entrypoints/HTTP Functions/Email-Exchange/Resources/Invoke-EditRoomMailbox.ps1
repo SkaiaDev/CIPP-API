@@ -76,13 +76,18 @@ Function Invoke-EditRoomMailbox {
         Identity = $MailboxObject.roomId
     }
 
-    $CalendarConfiguration = @(
-        'WorkDays', 'WorkHoursStartTime', 'WorkHoursEndTime', 'WorkingHoursTimeZone'
-    )
+    # Exchange parameter name = request field name
+    $CalendarConfiguration = @{
+        WorkDays              = 'WorkDays'
+        WorkingHoursStartTime = 'WorkHoursStartTime'
+        WorkingHoursEndTime   = 'WorkHoursEndTime'
+        WorkingHoursTimeZone  = 'WorkingHoursTimeZone'
+    }
 
-    foreach ($prop in $CalendarConfiguration) {
-        if (![string]::IsNullOrWhiteSpace($MailboxObject.$prop)) {
-            $UpdateCalendarConfigParams[$prop] = $MailboxObject.$prop
+    foreach ($Param in $CalendarConfiguration.Keys) {
+        $Value = $MailboxObject.($CalendarConfiguration[$Param])
+        if (![string]::IsNullOrWhiteSpace($Value)) {
+            $UpdateCalendarConfigParams[$Param] = $Value
         }
     }
 
@@ -132,7 +137,7 @@ Function Invoke-EditRoomMailbox {
         Write-LogMessage -headers $Request.Headers -API $APIName -tenant $Tenant -message "Failed to update room: $($MailboxObject.DisplayName). Error: $($ErrorMessage.NormalizedError)" -Sev 'Error' -LogData $ErrorMessage
         $Results.Add("Failed to update Room mailbox $($MailboxObject.userPrincipalName). $($ErrorMessage.NormalizedError)")
 
-        $StatusCode = [HttpStatusCode]::Forbidden
+        $StatusCode = [HttpStatusCode]::InternalServerError
     }
 
     $Body = [pscustomobject]@{ 'Results' = @($Results) }

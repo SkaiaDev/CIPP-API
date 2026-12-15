@@ -7,7 +7,7 @@ Function Invoke-ExecOneDriveShortCut {
     .SYNOPSIS
         Creates a OneDrive shortcut to a SharePoint library for one or more users.
     .DESCRIPTION
-        Accepts one { username, userid, siteUrl, destination, tenantFilter } object or an array of them (the Users table bulk action). Every user is attempted: a failure for one user (for example a shortcut that already exists) is reported in its place and does not stop the remaining users, so a bulk rollout never has to be re-run to find out where it got to. The response is one result per user plus a summary line, and only returns an error status when no user succeeded.
+        Accepts one { username, userid, siteUrl, destination, optional shortcutName, tenantFilter } object or an array of them (the Users table bulk action). Every user is attempted: a failure for one user (for example a shortcut that already exists) is reported in its place and does not stop the remaining users, so a bulk rollout never has to be re-run to find out where it got to. The response is one result per user plus a summary line, and only returns an error status when no user succeeded.
     #>
     [CmdletBinding()]
     param($Request, $TriggerMetadata)
@@ -31,7 +31,19 @@ Function Invoke-ExecOneDriveShortCut {
         $TenantFilter = $Entry.tenantFilter
         $Username = $Entry.username
         $UserId = $Entry.userid
-        $URL = if ($Entry.siteUrl -is [psobject] -and $Entry.siteUrl.PSObject.Properties['value']) { $Entry.siteUrl.value } else { $Entry.siteUrl }
+        # Site, optional document library (its URL) and optional folder in that library; siteUrl is the single-URL form
+        $Location = $Entry.location
+        $Library = [string]($Location.library.value ?? $Location.library)
+        $URL = if ($Library) {
+            $Library
+        } elseif ($Location.site) {
+            [string]($Location.site.value ?? $Location.site)
+        } elseif ($Entry.siteUrl -is [psobject] -and $Entry.siteUrl.PSObject.Properties['value']) {
+            $Entry.siteUrl.value
+        } else {
+            $Entry.siteUrl
+        }
+        if ($Library -and $Location.folder) { $URL = '{0}/{1}' -f $URL.TrimEnd('/'), ([string]$Location.folder).Trim('/') }
         $Destination = $Entry.destination
         if ($Destination -is [psobject] -and $Destination.PSObject.Properties['value']) {
             $Destination = $Destination.value
@@ -40,8 +52,10 @@ Function Invoke-ExecOneDriveShortCut {
             $Destination = 'root'
         }
 
+        $ShortcutName = [string]$Entry.shortcutName
+
         try {
-            $Message = New-CIPPOneDriveShortCut -Username $Username -UserId $UserId -TenantFilter $TenantFilter -URL $URL -Destination $Destination -Headers $Headers
+            $Message = New-CIPPOneDriveShortCut -Username $Username -UserId $UserId -TenantFilter $TenantFilter -URL $URL -Destination $Destination -ShortcutName $ShortcutName -Headers $Headers
             & $Add $Message 'success'
         } catch {
             # New-CIPPOneDriveShortCut has already logged the failure; record it and carry on with the next user
@@ -56,8 +70,7 @@ Function Invoke-ExecOneDriveShortCut {
         & $Add "Created OneDrive shortcuts for $Succeeded of $($Entries.Count) users. $Failed failed; see the entries above for the users to address manually." $SummaryState
     }
 
-    # Only an all-failed run is an error response; a partial failure is a 200 with the per-user entries above
-    $StatusCode = if ($Failed -eq $Entries.Count) { [HttpStatusCode]::InternalServerError } else { [HttpStatusCode]::OK }
+    $StatusCode = Get-CippBulkStatusCode -Total $Entries.Count -Failed $Failed
 
     return ([HttpResponseContext]@{
             StatusCode = $StatusCode

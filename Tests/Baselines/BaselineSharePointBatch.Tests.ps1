@@ -5,7 +5,7 @@
 
 BeforeAll {
     $script:RepoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
-    $Baselines = Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Baselines'
+    $Baselines = Join-Path $script:RepoRoot 'Modules/CIPPBaselines/Public'
 
     function New-CIPPDbRequest { param($TenantFilter, $Type) }
     function Write-LogMessage { param($API, $tenant, $message, $Sev, $LogData) }
@@ -23,12 +23,13 @@ BeforeAll {
 
     . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Get-CIPPIntuneCompareExclusions.ps1')
     . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Compare-CIPPIntuneObject.ps1')
-    . (Join-Path $Baselines 'Get-CIPPBaselineCacheRows.ps1')
-    . (Join-Path $Baselines 'Test-CIPPBaselineCacheCollected.ps1')
+    . (Join-Path $Baselines 'Helpers/Get-CIPPBaselineCommand.ps1')
+    . (Join-Path $Baselines 'Helpers/Get-CIPPBaselineCacheRows.ps1')
+    . (Join-Path $Baselines 'Helpers/Test-CIPPBaselineCacheCollected.ps1')
     foreach ($Name in @('ExcludedfileExt', 'sharingDomainRestriction', 'SPDirectSharing', 'SPOVersionControl',
             'MailContacts', 'ProfilePhotos', 'SecureScoreRemediation')) {
-        . (Join-Path $Baselines "Get-CIPPBaseline${Name}State.ps1")
-        . (Join-Path $Baselines "Invoke-CIPPBaseline${Name}.ps1")
+        . (Join-Path $Baselines "PrepareHooks/Get-CIPPBaseline${Name}State.ps1")
+        . (Join-Path $Baselines "Executors/Invoke-CIPPBaseline${Name}.ps1")
     }
 
     $script:Tenant = 'contoso.onmicrosoft.com'
@@ -171,8 +172,26 @@ Describe 'Get-CIPPBaselineSPOVersionControlState' {
         { Invoke-CIPPBaselineSPOVersionControl -Remediate ([PSCustomObject]@{ enableAutoTrim = $true; applyToExistingSites = $true }) -TenantFilter $script:Tenant -Current $null } | Should -Not -Throw
         Should -Invoke Set-CIPPSPOSiteBulk -Times 1 -Exactly
         Should -Invoke Set-CIPPSPOSiteBulk -Times 1 -Exactly -ParameterFilter {
-            @($Sites).Count -eq 2 -and @($Sites | Where-Object { $_.SiteUrl -like '*good' -and $_.Properties.InheritVersionPolicyFromTenant -eq $true }).Count -eq 1
+            @($Sites).Count -eq 2 -and @($Sites | Where-Object { $_.SiteUrl -like '*good' -and $_.Properties.InheritVersionPolicyFromTenant -eq $false }).Count -eq 1
         }
+    }
+
+    It 'queues existing libraries with an explicit policy and leaves new libraries inheriting' {
+        Mock Get-CIPPSPOTenant { [PSCustomObject]@{ _ObjectIdentity_ = 'fresh'; TenantFilter = $script:Tenant } }
+        Mock Set-CIPPSPOTenant { }
+        Mock New-GraphGetRequest { @([PSCustomObject]@{ webUrl = 'https://c.sharepoint.com/sites/a' }) }
+        $script:Sent = $null
+        Mock Set-CIPPSPOSiteBulk { $script:Sent = $Sites[0].Properties; @([PSCustomObject]@{ SiteUrl = $Sites[0].SiteUrl; Success = $true }) }
+
+        Invoke-CIPPBaselineSPOVersionControl -Remediate ([PSCustomObject]@{ enableAutoTrim = $true; applyToExistingSites = $true }) -TenantFilter $script:Tenant -Current $null
+        $script:Sent.ApplyToExistingDocumentLibraries | Should -BeTrue
+        $script:Sent.ContainsKey('ApplyToNewDocumentLibraries') | Should -BeFalse
+        @($script:Sent.MajorVersionLimit, $script:Sent.ExpireVersionsAfterDays, $script:Sent.MajorWithMinorVersionsLimit) | Should -Be @(-1, -1, -1)
+
+        Invoke-CIPPBaselineSPOVersionControl -Remediate ([PSCustomObject]@{ enableAutoTrim = $false; majorVersionLimit = 100; expireVersionsAfterDays = 0; applyToExistingSites = $true }) -TenantFilter $script:Tenant -Current $null
+        $script:Sent.EnableAutoExpirationVersionTrim | Should -BeFalse
+        $script:Sent.MajorVersionLimit | Should -Be 100
+        $script:Sent.ContainsKey('MajorWithMinorVersionsLimit') | Should -BeFalse
     }
 }
 
@@ -280,6 +299,23 @@ Describe 'Get-CIPPBaselineSecureScoreRemediationState' {
         $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ Ignored = @('AdminMFAV2') } }
         $Prepared = Get-CIPPBaselineSecureScoreRemediationState -Item $Item -TenantFilter $script:Tenant
         @($Prepared.Current.controlsOutOfState) | Should -Not -Contain 'SomeOtherControl'
+    }
+
+    It 'never grades Defender scid_ controls' {
+        Mock New-CIPPDbRequest { @(@{ id = 'scid_2513'; controlStateUpdates = @() } | ConvertTo-Cached) }
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ ThirdParty = @([PSCustomObject]@{ value = 'scid_2513' }) } }
+        $Prepared = Get-CIPPBaselineSecureScoreRemediationState -Item $Item -TenantFilter $script:Tenant
+        (Get-Verdict -Expected $Prepared.Expected -Current $Prepared.Current).Count | Should -Be 0
+        @($Prepared.Current.driftedControls).Count | Should -Be 0
+    }
+
+    It 'reports Changed=false and writes nothing when only scid_ controls drifted' {
+        Mock New-GraphBulkRequest { }
+        $Current = [PSCustomObject]@{ driftedControls = @([PSCustomObject]@{ Control = 'scid_2513'; State = 'thirdParty'; Reason = 'ThirdParty' }) }
+        $Output = Invoke-CIPPBaselineSecureScoreRemediation -Remediate ([PSCustomObject]@{}) -TenantFilter $script:Tenant -Current $Current
+        $Output.Changed | Should -BeFalse
+        $Output.PSObject.Properties['Changed'] | Should -Not -BeNullOrEmpty
+        Should -Invoke New-GraphBulkRequest -Times 0 -Exactly
     }
 
     It 'skips Defender scid_ controls and bulk-patches the rest with the SecureScore vendor block' {

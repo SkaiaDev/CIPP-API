@@ -24,6 +24,15 @@ function New-CIPPBecRunRequest {
     .PARAMETER RequestedFromIP
         The requesting technician's address (first x-forwarded-for hop). The run treats it as the
         technician's, never the user's or the attacker's.
+    .PARAMETER WindowDays
+        How many days of history the run covers, ending now (1-30). 0 (the default) lets the run
+        decide: 7 days, or 30 for a tenant with Entra ID P1/P2.
+    .PARAMETER WindowHours
+        How many hours of history the run covers, ending now (1-23), instead of WindowDays.
+    .PARAMETER WindowStart
+        Start of a custom range (ISO 8601 UTC), instead of WindowDays or WindowHours.
+    .PARAMETER WindowEnd
+        End of the custom range (ISO 8601 UTC); the run's start time when omitted.
     .FUNCTIONALITY
         Internal
     #>
@@ -35,8 +44,21 @@ function New-CIPPBecRunRequest {
         [string]$DisplayName,
         [string]$RequestedBy = 'CIPP',
         [string]$QueueId,
-        [string]$RequestedFromIP
+        [string]$RequestedFromIP,
+        [ValidateRange(0, 30)][int]$WindowDays = 0,
+        [ValidateRange(0, 23)][int]$WindowHours = 0,
+        [string]$WindowStart,
+        [string]$WindowEnd
     )
+    $Window = @{}
+    if ($WindowStart) {
+        $Window.WindowStart = $WindowStart
+        if ($WindowEnd) { $Window.WindowEnd = $WindowEnd }
+    } elseif ($WindowHours -gt 0) {
+        $Window.WindowHours = $WindowHours
+    } elseif ($WindowDays -gt 0) {
+        $Window.WindowDays = $WindowDays
+    }
 
     # The UPN drives every mailbox-scoped collector and the audit-record attribution in the run; a blank
     # one makes those throw "empty string" and the tenant-wide record filter match everything. Resolve it
@@ -66,6 +88,7 @@ function New-CIPPBecRunRequest {
         if ($DisplayName) { $Properties.DisplayName = $DisplayName }
         if ($QueueId) { $Properties.QueueId = $QueueId }
         if ($RequestedFromIP) { $Properties.RequestedFromIP = $RequestedFromIP }
+        foreach ($Key in $Window.Keys) { $Properties[$Key] = $Window[$Key] }
         $null = Set-CIPPBecReport -TenantFilter $TenantFilter -CaseId $CaseId -Replace -Properties $Properties
         # The progress job: every step pending, row status queued, until Push-BECRun takes over.
         $null = New-CIPPAsyncDeployment -JobId $CaseId -Names @($Name) -StepTitles @($RunSteps.Title) -Source 'BEC' -TenantFilter $TenantFilter
@@ -79,6 +102,7 @@ function New-CIPPBecRunRequest {
         CaseId       = $CaseId
     }
     if ($RequestedFromIP) { $Item.RequestedFromIP = $RequestedFromIP; $Item.RequestedBy = $RequestedBy }
+    foreach ($Key in $Window.Keys) { $Item[$Key] = $Window[$Key] }
     if ($QueueId) {
         $Item.QueueId = $QueueId
         $Item.QueueName = "BEC investigation $Name"

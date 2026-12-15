@@ -2,6 +2,8 @@ function Start-WebhookOrchestrator {
     <#
     .SYNOPSIS
     Start the Webhook Orchestrator
+    .FUNCTIONALITY
+    Internal
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param()
@@ -28,6 +30,7 @@ function Start-WebhookOrchestrator {
                 FunctionName = 'GetPendingWebhooks'
             }
             SkipLog          = $true
+            AllowCollision   = $false
         }
         if ($PSCmdlet.ShouldProcess('Start-WebhookOrchestrator', 'Starting Webhook Orchestrator')) {
             Start-CIPPOrchestrator -InputObject $InputObject

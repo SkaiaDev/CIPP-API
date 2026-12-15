@@ -13,10 +13,13 @@ BeforeAll {
     function Get-CIPPAsyncDeployment { param($JobId) }
     function Set-CIPPAsyncDeploymentStatus { param($JobId, $Name, $Status, $Logs) }
     function Set-CIPPAsyncDeploymentStep { param($JobId, $Name, $StepIndex, $StepStatus, $Message) }
+    function Add-CIPPRealtimeWatch { param($JobId, [switch]$Run) }
     function Write-LogMessage { param($message, $tenant, $API, $tenantId, $headers, $user, $sev, $LogData) }
     function Get-CippException { param($Exception) [pscustomobject]@{ NormalizedError = $Exception.Exception.Message } }
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/BEC/Get-CIPPBecRunSteps.ps1')
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/BEC/New-CIPPBecRunRequest.ps1')
+    . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/BEC/Resolve-CIPPBecWindowRequest.ps1')
+    . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/Get-CippErrorStatusCode.ps1')
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/BEC/ConvertTo-CIPPBecHostAddress.ps1')
     $FunctionPath = Get-ChildItem -Path (Join-Path $RepoRoot 'Modules') -Recurse -Filter 'Invoke-ExecBECCheck.ps1' | Select-Object -First 1
     . $FunctionPath.FullName
@@ -41,6 +44,7 @@ Describe 'Invoke-ExecBECCheck' {
         Mock Get-CIPPAsyncDeployment { @() }
         Mock Set-CIPPAsyncDeploymentStatus { }
         Mock Set-CIPPAsyncDeploymentStep { }
+        Mock Add-CIPPRealtimeWatch { }
         Mock Write-LogMessage { }
     }
 
@@ -87,9 +91,100 @@ Describe 'Invoke-ExecBECCheck' {
             $Response.Body.GUID | Should -Be 'BEC-20260820120000-new001'
             $Response.Body.Status | Should -Be 'Waiting'
             Should -Invoke Set-CIPPBecReport -Times 1 -ParameterFilter { $Replace.IsPresent -and $Properties.Status -eq 'Waiting' -and $Properties.UserId -eq 'u1' -and $Properties.RequestedBy -eq 'tech@msp.com' -and $CaseId -eq 'BEC-20260820120000-new001' }
-            Should -Invoke New-CIPPAsyncDeployment -Times 1 -ParameterFilter { $JobId -eq 'BEC-20260820120000-new001' -and $Names -contains 'user@contoso.com' -and @($StepTitles).Count -eq 14 -and $Source -eq 'BEC' }
-            Should -Invoke Start-CIPPOrchestrator -Times 1 -ParameterFilter { $InputObject.Sequential -and @($InputObject.Batch).Count -eq 14 -and $InputObject.Batch[0].FunctionName -eq 'BECRun' -and $InputObject.Batch[0].Step -eq 'AuditLog' -and $InputObject.Batch[0].CaseId -eq 'BEC-20260820120000-new001' -and $InputObject.Batch[0].UserID -eq 'u1' -and $InputObject.Batch[0].RequestedFromIP -eq '2001:db8::77' }
+            Should -Invoke New-CIPPAsyncDeployment -Times 1 -ParameterFilter { $JobId -eq 'BEC-20260820120000-new001' -and $Names -contains 'user@contoso.com' -and @($StepTitles).Count -eq 15 -and $Source -eq 'BEC' }
+            Should -Invoke Start-CIPPOrchestrator -Times 1 -ParameterFilter { $InputObject.Sequential -and @($InputObject.Batch).Count -eq 15 -and $InputObject.Batch[0].FunctionName -eq 'BECRun' -and $InputObject.Batch[0].Step -eq 'AuditLog' -and $InputObject.Batch[0].CaseId -eq 'BEC-20260820120000-new001' -and $InputObject.Batch[0].UserID -eq 'u1' -and $InputObject.Batch[0].RequestedFromIP -eq '2001:db8::77' }
             Should -Invoke Set-CIPPBecReport -Times 1 -ParameterFilter { $Properties.RequestedFromIP -eq '2001:db8::77' } -Because "the requester's first x-forwarded-for hop, without port or brackets, is recorded as the technician's address"
+        }
+
+        It 'passes a chosen window (1-30 days) to the run and records it on the case' {
+            Mock Get-CIPPBecReport { @($script:Completed) }
+            $Response = Invoke-ExecBECCheck -Request (New-Request -Body ([pscustomobject]@{ tenantFilter = 'contoso.com'; userid = 'u1'; userName = 'user@contoso.com'; windowDays = 14 })) -TriggerMetadata $null
+            $Response.StatusCode | Should -Be 200
+            Should -Invoke Start-CIPPOrchestrator -Times 1 -ParameterFilter { $InputObject.Batch[0].WindowDays -eq 14 }
+            Should -Invoke Set-CIPPBecReport -Times 1 -ParameterFilter { $Properties.WindowDays -eq 14 }
+        }
+
+        It 'leaves the window to the run when none (or an empty one) is given' {
+            Mock Get-CIPPBecReport { @($script:Completed) }
+            $Response = Invoke-ExecBECCheck -Request (New-Request -Body ([pscustomobject]@{ tenantFilter = 'contoso.com'; userid = 'u1'; userName = 'user@contoso.com'; windowDays = '' })) -TriggerMetadata $null
+            $Response.StatusCode | Should -Be 200
+            Should -Invoke Start-CIPPOrchestrator -Times 1 -ParameterFilter { -not $InputObject.Batch[0].ContainsKey('WindowDays') }
+        }
+
+        It 'refuses a window over 30 days, under one, or not a number, without queueing' {
+            Mock Get-CIPPBecReport { @($script:Completed) }
+            foreach ($Bad in @(31, 0, 'soon')) {
+                $Response = Invoke-ExecBECCheck -Request (New-Request -Body ([pscustomobject]@{ tenantFilter = 'contoso.com'; userid = 'u1'; userName = 'user@contoso.com'; windowDays = $Bad })) -TriggerMetadata $null
+                $Response.StatusCode | Should -Be 400
+                $Response.Body.Error | Should -Match 'windowDays'
+            }
+            Should -Invoke Start-CIPPOrchestrator -Times 0
+        }
+
+        It 'passes an hour preset (1-23 hours) to the run and records it on the case' {
+            Mock Get-CIPPBecReport { @($script:Completed) }
+            $Response = Invoke-ExecBECCheck -Request (New-Request -Body ([pscustomobject]@{ tenantFilter = 'contoso.com'; userid = 'u1'; userName = 'user@contoso.com'; windowHours = 4 })) -TriggerMetadata $null
+            $Response.StatusCode | Should -Be 200
+            Should -Invoke Start-CIPPOrchestrator -Times 1 -ParameterFilter { $InputObject.Batch[0].WindowHours -eq 4 -and -not $InputObject.Batch[0].ContainsKey('WindowDays') }
+            Should -Invoke Set-CIPPBecReport -Times 1 -ParameterFilter { $Properties.WindowHours -eq 4 }
+        }
+
+        It 'refuses an hour preset outside 1-23' {
+            Mock Get-CIPPBecReport { @($script:Completed) }
+            foreach ($Bad in @(0, 24, 'soon')) {
+                $Response = Invoke-ExecBECCheck -Request (New-Request -Body ([pscustomobject]@{ tenantFilter = 'contoso.com'; userid = 'u1'; userName = 'user@contoso.com'; windowHours = $Bad })) -TriggerMetadata $null
+                $Response.StatusCode | Should -Be 400
+                $Response.Body.Error | Should -Match 'windowHours'
+            }
+            Should -Invoke Start-CIPPOrchestrator -Times 0
+        }
+
+        It 'passes a custom range as UTC, with and without an end' {
+            Mock Get-CIPPBecReport { @($script:Completed) }
+            $From = [datetime]::UtcNow.AddDays(-2)
+            $To = [datetime]::UtcNow.AddDays(-1)
+            # an offset is converted to UTC
+            $FromText = [DateTimeOffset]::new($From).ToOffset([timespan]::FromHours(2)).ToString('yyyy-MM-ddTHH:mm:sszzz')
+            $Response = Invoke-ExecBECCheck -Request (New-Request -Body ([pscustomobject]@{ tenantFilter = 'contoso.com'; userid = 'u1'; userName = 'user@contoso.com'; windowStart = $FromText; windowEnd = $To.ToString('o') })) -TriggerMetadata $null
+            $Response.StatusCode | Should -Be 200
+            Should -Invoke Start-CIPPOrchestrator -Times 1 -ParameterFilter { $InputObject.Batch[0].WindowStart -eq $From.ToString('yyyy-MM-ddTHH:mm:ss.0000000Z') -and $InputObject.Batch[0].WindowEnd -eq $To.ToString('o') }
+            Should -Invoke Set-CIPPBecReport -Times 1 -ParameterFilter { $Properties.WindowStart -and $Properties.WindowEnd }
+
+            $Response = Invoke-ExecBECCheck -Request (New-Request -Body ([pscustomobject]@{ tenantFilter = 'contoso.com'; userid = 'u1'; userName = 'user@contoso.com'; windowStart = $From.ToString('o') })) -TriggerMetadata $null
+            $Response.StatusCode | Should -Be 200
+            Should -Invoke Start-CIPPOrchestrator -Times 1 -ParameterFilter { $InputObject.Batch[0].WindowStart -eq $From.ToString('o') -and -not $InputObject.Batch[0].ContainsKey('WindowEnd') }
+        }
+
+        It 'refuses a bad custom range: <Case>' -ForEach @(
+            @{ Case = 'unparseable start'; Start = 'yesterday-ish'; End = $null; Match = 'windowStart must be an ISO 8601' }
+            @{ Case = 'unparseable end'; Start = 'past:2'; End = 'soonish'; Match = 'windowEnd must be an ISO 8601' }
+            @{ Case = 'end before start'; Start = 'past:1'; End = 'past:2'; Match = 'before windowEnd' }
+            @{ Case = 'end in the future'; Start = 'past:1'; End = 'future'; Match = 'future' }
+            @{ Case = 'start over 30 days ago'; Start = 'past:31'; End = $null; Match = '30 days' }
+            @{ Case = 'shorter than 15 minutes'; Start = 'minutes:10'; End = $null; Match = '15 minutes' }
+            @{ Case = 'end without a start'; Start = $null; End = 'past:1'; Match = 'needs a windowStart' }
+        ) {
+            Mock Get-CIPPBecReport { @($script:Completed) }
+            $Resolve = { param($Spec) switch -Regex ($Spec) { '^past:(\d+)$' { [datetime]::UtcNow.AddDays(-[int]$Matches[1]).ToString('o') } '^minutes:(\d+)$' { [datetime]::UtcNow.AddMinutes(-[int]$Matches[1]).ToString('o') } '^future$' { [datetime]::UtcNow.AddHours(2).ToString('o') } default { $Spec } } }
+            $Body = [pscustomobject]@{ tenantFilter = 'contoso.com'; userid = 'u1'; userName = 'user@contoso.com'; windowStart = (& $Resolve $Start); windowEnd = (& $Resolve $End) }
+            $Response = Invoke-ExecBECCheck -Request (New-Request -Body $Body) -TriggerMetadata $null
+            $Response.StatusCode | Should -Be 400
+            $Response.Body.Error | Should -Match $Match
+            Should -Invoke Start-CIPPOrchestrator -Times 0
+        }
+
+        It 'refuses a mixture of window forms: <Case>' -ForEach @(
+            @{ Case = 'days and hours'; Extra = @{ windowDays = 7; windowHours = 4 } }
+            @{ Case = 'days and a range'; Extra = @{ windowDays = 7; windowStart = 'past' } }
+            @{ Case = 'hours and a range end'; Extra = @{ windowHours = 4; windowEnd = 'past' } }
+        ) {
+            Mock Get-CIPPBecReport { @($script:Completed) }
+            $Body = @{ tenantFilter = 'contoso.com'; userid = 'u1'; userName = 'user@contoso.com' }
+            foreach ($Key in $Extra.Keys) { $Body[$Key] = if ($Extra[$Key] -eq 'past') { [datetime]::UtcNow.AddDays(-1).ToString('o') } else { $Extra[$Key] } }
+            $Response = Invoke-ExecBECCheck -Request (New-Request -Body ([pscustomobject]$Body)) -TriggerMetadata $null
+            $Response.StatusCode | Should -Be 400
+            $Response.Body.Error | Should -Match 'only one of'
+            Should -Invoke Start-CIPPOrchestrator -Times 0
         }
 
         It 'POST without a userid fails cleanly and queues nothing' {
@@ -114,7 +209,8 @@ Describe 'Invoke-ExecBECCheck' {
             $Response.Body.Progress.Steps[1].Status | Should -Be 'running'
             Should -Invoke Get-CIPPBecReport -Times 1 -ParameterFilter { $CaseId -eq 'BEC-w' -and $IncludeResults.IsPresent }
             Should -Invoke Get-CIPPAsyncDeployment -Times 1 -ParameterFilter { $JobId -eq 'BEC-w' }
-            Should -Invoke Set-CIPPBecReport -Times 0 -Because 'a run that progressed a minute ago is not stale'
+            Should -Invoke Set-CIPPBecReport -Times 0
+            Should -Invoke Add-CIPPRealtimeWatch -Times 1 -Exactly -ParameterFilter { $JobId -eq 'BEC-w' } -Because 'the reader follows the case live from here instead of polling'
         }
 
         It 'returns containment already run against the case while it is still running' {
@@ -126,29 +222,12 @@ Describe 'Invoke-ExecBECCheck' {
             $Response.Body.Containment[0].Actions | Should -Be @('RevokeSessions')
         }
 
-        It 'marks a run with no progress for longer than 20 minutes as failed, on the job rows too, and says why' {
-            Mock Get-CIPPBecReport { [pscustomobject]@{ CaseId = 'BEC-stale'; Status = 'Running'; Scope = 'Full'; RequestedAt = (Get-Date).ToUniversalTime().AddMinutes(-50).ToString('o'); StartedAt = (Get-Date).ToUniversalTime().AddMinutes(-45).ToString('o') } }
-            Mock Get-CIPPAsyncDeployment { @([pscustomobject]@{ Name = 'user@contoso.com'; Status = 'running'; LastUpdate = [DateTimeOffset]::UtcNow.AddMinutes(-35); Steps = @([pscustomobject]@{ Title = 'Audit log'; Status = 'succeeded'; Message = 'Done' }, [pscustomobject]@{ Title = 'Sign-ins'; Status = 'running'; Message = 'Reading sign-ins' }); Logs = '' }) }
-            $Response = Invoke-ExecBECCheck -Request (New-Request @{ tenantFilter = 'contoso.com'; GUID = 'BEC-stale' }) -TriggerMetadata $null
-            $Response.StatusCode | Should -Be 200
-            $Response.Body.Waiting | Should -BeFalse
-            $Response.Body.Status | Should -Be 'Error'
-            $Response.Body.Error | Should -Match 'No progress for more than 20 minutes'
-            Should -Invoke Set-CIPPBecReport -Times 1 -ParameterFilter { $CaseId -eq 'BEC-stale' -and $Properties.Status -eq 'Error' -and $Properties.ErrorMessage -match 'No progress' }
-            Should -Invoke Set-CIPPAsyncDeploymentStep -Times 1 -ParameterFilter { $JobId -eq 'BEC-stale' -and $StepIndex -eq 1 -and $StepStatus -eq 'failed' }
-            Should -Invoke Set-CIPPAsyncDeploymentStatus -Times 1 -ParameterFilter { $JobId -eq 'BEC-stale' -and $Status -eq 'failed' }
-            Should -Invoke Write-LogMessage -Times 1 -ParameterFilter { $message -match 'marked failed' }
-        }
-
-        It 'judges a queued run with no job rows by when it was requested' {
-            Mock Get-CIPPBecReport { [pscustomobject]@{ CaseId = 'BEC-q'; Status = 'Waiting'; Scope = 'Full'; RequestedAt = (Get-Date).ToUniversalTime().AddMinutes(-5).ToString('o') } }
-            Mock Get-CIPPAsyncDeployment { @() }
-            (Invoke-ExecBECCheck -Request (New-Request @{ tenantFilter = 'contoso.com'; GUID = 'BEC-q' }) -TriggerMetadata $null).Body.Waiting | Should -BeTrue
-            Mock Get-CIPPBecReport { [pscustomobject]@{ CaseId = 'BEC-q'; Status = 'Waiting'; Scope = 'Full'; RequestedAt = (Get-Date).ToUniversalTime().AddMinutes(-25).ToString('o') } }
-            $Old = Invoke-ExecBECCheck -Request (New-Request @{ tenantFilter = 'contoso.com'; GUID = 'BEC-q' }) -TriggerMetadata $null
-            $Old.Body.Waiting | Should -BeFalse
-            $Old.Body.Error | Should -Match 'abandoned'
-            Should -Invoke Set-CIPPAsyncDeploymentStatus -Times 0 -Because 'there are no job rows to mark'
+        It 'keeps a quiet run waiting however long its phase has been running' {
+            Mock Get-CIPPBecReport { [pscustomobject]@{ CaseId = 'BEC-slow'; Status = 'Running'; RequestedAt = (Get-Date).ToUniversalTime().AddMinutes(-50).ToString('o'); StartedAt = (Get-Date).ToUniversalTime().AddMinutes(-45).ToString('o') } }
+            Mock Get-CIPPAsyncDeployment { @([pscustomobject]@{ Name = 'user@contoso.com'; Status = 'running'; LastUpdate = [DateTimeOffset]::UtcNow.AddMinutes(-35); Steps = @([pscustomobject]@{ Title = 'Attacker IPs'; Status = 'running'; Message = '' }); Logs = '' }) }
+            (Invoke-ExecBECCheck -Request (New-Request @{ tenantFilter = 'contoso.com'; GUID = 'BEC-slow' }) -TriggerMetadata $null).Body.Waiting | Should -BeTrue
+            Should -Invoke Set-CIPPBecReport -Times 0
+            Should -Invoke Set-CIPPAsyncDeploymentStatus -Times 0
         }
 
         It 'reports Waiting without progress when the job rows are missing' {

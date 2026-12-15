@@ -66,8 +66,8 @@ function Invoke-ListEquipment {
 
                 # Calendar configuration from Get-MailboxCalendarConfiguration
                 workDays                       = $CalendarConfig.WorkDays
-                workHoursStartTime             = $CalendarConfig.WorkHoursStartTime
-                workHoursEndTime               = $CalendarConfig.WorkHoursEndTime
+                workHoursStartTime             = if ($CalendarConfig.WorkingHoursStartTime) { [System.Xml.XmlConvert]::ToTimeSpan($CalendarConfig.WorkingHoursStartTime).ToString('hh\:mm') } else { $null }
+                workHoursEndTime               = if ($CalendarConfig.WorkingHoursEndTime) { [System.Xml.XmlConvert]::ToTimeSpan($CalendarConfig.WorkingHoursEndTime).ToString('hh\:mm') } else { $null }
                 workingHoursTimeZone           = $CalendarConfig.WorkingHoursTimeZone
             }
         } else {
@@ -81,7 +81,7 @@ function Invoke-ListEquipment {
 
     } catch {
         $ErrorMessage = Get-NormalizedError -Message $_.Exception.Message
-        $StatusCode = [HttpStatusCode]::Forbidden
+        $StatusCode = [HttpStatusCode]::InternalServerError
         $Results = $ErrorMessage
     }
 

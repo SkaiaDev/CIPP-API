@@ -5,6 +5,7 @@
 BeforeAll {
     $RepoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     . (Get-ChildItem -Path (Join-Path $RepoRoot 'Modules') -Recurse -Filter 'Resolve-CippReportDataToken.ps1' | Select-Object -First 1 -ExpandProperty FullName)
+    . (Get-ChildItem -Path (Join-Path $RepoRoot 'Modules') -Recurse -Filter 'Format-CippReportDate.ps1' | Select-Object -First 1 -ExpandProperty FullName)
 
     $script:Db = @{
         Users   = @(
@@ -119,7 +120,7 @@ Describe 'Resolve-CippReportDataToken' {
 
     It 'plots a value per row in date order, as a Secure Score trend needs' {
         $Blocks = Resolve-Blocks @(@{ type = 'chart'; chartKind = 'trend'; chartSource = @{ type = 'SecureScore'; field = 'createdDateTime'; valueField = 'currentScore'; filter = $null }; chartData = @() })
-        ($Blocks[0].chartData | ForEach-Object { "$($_.label)=$($_.value)" }) -join ';' | Should -Be 'Aug 22=210.5;Aug 23=213.69;Aug 24=213.71'
+        ($Blocks[0].chartData | ForEach-Object { "$($_.label)=$($_.value)" }) -join ';' | Should -Be '22 Aug=210.5;23 Aug=213.69;24 Aug=213.71'
     }
 
     It 'plots a value per row in row order when the labels are not dates, and treats Count of rows as counting' {
@@ -157,5 +158,42 @@ Describe 'Resolve-CippReportDataToken' {
         $Blocks = Resolve-Blocks @(ConvertFrom-Json -InputObject $Json)
         $Blocks[0].stats[0].value | Should -Be 3
         $Blocks[1].title | Should -Be '4 devices'
+    }
+}
+
+Describe 'Resolve-CippReportDataToken Security Simulations collections' {
+    BeforeAll {
+        function Test-CIPPStandardLicense { param($StandardName, $TenantFilter, $Preset, [switch]$SkipLog) $script:Licensed }
+        function Get-CIPPCAGapAnalysis {
+            param($TenantFilter)
+            $script:Analyses++
+            [PSCustomObject]@{
+                policyCount = 12; enabledCount = 9; reportOnlyCount = 2; disabledCount = 1
+                findings    = @(
+                    [PSCustomObject]@{ title = 'No MFA for guests'; severity = 'High'; category = 'MFA' }
+                    [PSCustomObject]@{ title = 'Legacy auth allowed'; severity = 'Critical'; category = 'Legacy' }
+                    [PSCustomObject]@{ title = 'Break glass missing'; severity = 'High'; category = 'Resilience' }
+                )
+                personaMatrix = [PSCustomObject]@{ cells = @(
+                        [PSCustomObject]@{ persona = 'Admins'; control = 'Require MFA'; state = 'Covered' }
+                        [PSCustomObject]@{ persona = 'Guests'; control = 'Require MFA'; state = 'Gap' }
+                    ) }
+                score       = [PSCustomObject]@{ score = 6; scoreMax = 10; enforcedControls = 14; applicableControls = 20; criticalFindings = 1; highFindings = 2 }
+            }
+        }
+    }
+    BeforeEach { $script:Analyses = 0; $script:Licensed = $true }
+
+    It 'reads findings, persona coverage and the posture score from one gap analysis' {
+        $Blocks = Resolve-Blocks @(@{ type = 'note'; content = 'High: &CAGapFindings.severity=High&, gaps: &CAPersonaCoverage.state=Gap&, score &CAPosture.score:max&/&CAPosture.scoreMax:max&, policies &CAPosture.policyCount:max&' })
+        $Blocks[0].content | Should -Be 'High: 2, gaps: 1, score 6/10, policies 12'
+        $script:Analyses | Should -Be 1
+    }
+
+    It 'leaves the tokens as written when the tenant is not licensed for Conditional Access' {
+        $script:Licensed = $false
+        $Blocks = Resolve-Blocks @(@{ type = 'note'; content = 'Findings: &CAGapFindings&' })
+        $Blocks[0].content | Should -Be 'Findings: &CAGapFindings&'
+        $script:Analyses | Should -Be 0
     }
 }

@@ -20,11 +20,8 @@ Function Invoke-ListSiteMembers {
     $SiteId = $Request.Query.SiteId
     $SiteUrl = $Request.Query.SiteUrl
     $Filter = $Request.Query.Filter
-
-    # A SharePoint user entity is a guest/external identity when either guest flag is set or
-    # the claims login carries the external-user or spo-guest marker.
-    function Test-SPGuestUser($User) {
-        [bool]$User.IsShareByEmailGuestUser -or [bool]$User.IsEmailAuthenticationGuestUser -or $User.LoginName -match '(?i)#ext#|urn%3aspo%3aguest'
+    if (-not $SiteId -and -not $SiteUrl) {
+        return ([HttpResponseContext]@{ StatusCode = [HttpStatusCode]::BadRequest; Body = @{ Results = 'SiteId or SiteUrl is required' } })
     }
 
     try {
@@ -93,7 +90,7 @@ Function Invoke-ListSiteMembers {
                                 UserPrincipalName = if ($User.PrincipalType -eq 1) { ($User.LoginName -split '\|')[-1] } else { $null }
                                 Group             = $Role
                                 Type              = $Type
-                                IsGuest           = (Test-SPGuestUser $User)
+                                IsGuest           = (Test-CIPPSharePointGuestUser -User $User)
                                 IsSiteAdmin       = $false
                             })
                     }
@@ -114,13 +111,14 @@ Function Invoke-ListSiteMembers {
                             LoginName         = $Admin.LoginName
                             UserPrincipalName = if ($Admin.PrincipalType -eq 1) { ($Admin.LoginName -split '\|')[-1] } else { $null }
                             Group             = 'Site Admins'
-                            IsGuest           = (Test-SPGuestUser $Admin)
+                            IsGuest           = (Test-CIPPSharePointGuestUser -User $Admin)
                             Type              = if ($Admin.PrincipalType -eq 1) { 'User' } elseif ($Admin.LoginName -match 'federateddirectoryclaimprovider') { 'M365 Group' } else { 'Other' }
                             IsSiteAdmin       = $true
                         })
                 }
             }
         } catch {
+            if ($_.Exception -is [System.ArgumentException]) { throw }
             # SharePoint REST unavailable (e.g. no certificate/consent) - fall back to the
             # hidden User Information List via Graph. This lists everyone ever resolved on
             # the site rather than actual role group membership.
@@ -152,7 +150,7 @@ Function Invoke-ListSiteMembers {
         $StatusCode = [HttpStatusCode]::OK
         $Body = @($Members)
     } catch {
-        $StatusCode = [HttpStatusCode]::Forbidden
+        $StatusCode = Get-CippErrorStatusCode -ErrorRecord $_
         $Body = Get-NormalizedError -Message $_.Exception.Message
     }
 

@@ -7,6 +7,7 @@ function Invoke-ExecCIPPDBCacheAdmin {
         Typed alternative to Table Maintenance for the reporting cache. List returns decoded
         cache objects stamped with CIPPPartitionKey / CIPPRowKey / CIPPETag so the UI can
         delete by storage key. Empty clears an entire type for a tenant (or AllTenants).
+        RefreshAll starts the nightly full cache collection for every tenant now.
 
     .FUNCTIONALITY
         Entrypoint
@@ -28,17 +29,30 @@ function Invoke-ExecCIPPDBCacheAdmin {
     if ([string]::IsNullOrWhiteSpace($Action)) {
         return ([HttpResponseContext]@{
                 StatusCode = [HttpStatusCode]::BadRequest
-                Body       = @{ Results = 'Error: Action is required (List, Remove, Empty)' }
+                Body       = @{ Results = 'Error: Action is required (List, Remove, Empty, RefreshAll)' }
+            })
+    }
+
+    $ValidationError = switch ($Action) {
+        'List' { if ([string]::IsNullOrWhiteSpace($TenantFilter) -or [string]::IsNullOrWhiteSpace($Type)) { 'List requires TenantFilter and Type' } }
+        'Remove' {
+            if ([string]::IsNullOrWhiteSpace($Type)) { 'Remove requires Type' }
+            elseif (-not $Body.Rows) { 'Remove requires Rows with CIPPPartitionKey/CIPPRowKey (or PartitionKey/RowKey)' }
+        }
+        'Empty' { if ([string]::IsNullOrWhiteSpace($TenantFilter) -or [string]::IsNullOrWhiteSpace($Type)) { 'Empty requires TenantFilter and Type' } }
+        'RefreshAll' { }
+        default { "Unknown Action '$Action'. Use List, Remove, Empty, or RefreshAll." }
+    }
+    if ($ValidationError) {
+        return ([HttpResponseContext]@{
+                StatusCode = [HttpStatusCode]::BadRequest
+                Body       = @{ Results = $ValidationError }
             })
     }
 
     try {
         switch ($Action) {
             'List' {
-                if ([string]::IsNullOrWhiteSpace($TenantFilter) -or [string]::IsNullOrWhiteSpace($Type)) {
-                    throw 'List requires TenantFilter and Type'
-                }
-
                 $IsAllTenants = $TenantFilter -eq 'AllTenants'
                 $DbTenant = if ($IsAllTenants) { 'allTenants' } else { $TenantFilter }
                 $Rows = @(Get-CIPPDbItem -TenantFilter $DbTenant -Type $Type)
@@ -79,14 +93,7 @@ function Invoke-ExecCIPPDBCacheAdmin {
             }
 
             'Remove' {
-                if ([string]::IsNullOrWhiteSpace($Type)) {
-                    throw 'Remove requires Type'
-                }
-
                 $Rows = @($Body.Rows)
-                if ($Rows.Count -eq 0) {
-                    throw 'Remove requires Rows with CIPPPartitionKey/CIPPRowKey (or PartitionKey/RowKey)'
-                }
 
                 # Deduplicate by partition+row so array-unrolled List rows sharing one entity delete once
                 $Seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -119,10 +126,6 @@ function Invoke-ExecCIPPDBCacheAdmin {
             }
 
             'Empty' {
-                if ([string]::IsNullOrWhiteSpace($TenantFilter) -or [string]::IsNullOrWhiteSpace($Type)) {
-                    throw 'Empty requires TenantFilter and Type'
-                }
-
                 $ClearResult = Clear-CIPPDbCache -TenantFilter $TenantFilter -Type $Type
                 Write-LogMessage -API $APIName -tenant $TenantFilter -message "Emptied $Type cache for $($ClearResult.Tenant): $($ClearResult.RemovedCount) row(s)" -sev Warning
                 return ([HttpResponseContext]@{
@@ -134,15 +137,36 @@ function Invoke-ExecCIPPDBCacheAdmin {
                     })
             }
 
-            default {
-                throw "Unknown Action '$Action'. Use List, Remove, or Empty."
+            'RefreshAll' {
+                # Same pipeline as the nightly timer: low priority, one capped run per tenant, skipped while one is active
+                $Run = Start-CIPPDBCacheOrchestrator
+                if (-not $Run) {
+                    return ([HttpResponseContext]@{
+                            StatusCode = [HttpStatusCode]::NotFound
+                            Body       = @{ Results = 'No tenants found to refresh' }
+                        })
+                }
+                $Message = if ($Run.Skipped) {
+                    'A full cache refresh is already running, so this request was skipped'
+                } else {
+                    Write-LogMessage -Headers $Request.Headers -API $APIName -tenant 'AllTenants' -message "Started a full cache refresh for $($Run.TenantCount) tenants" -sev Info
+                    "Started a full cache refresh for $($Run.TenantCount) tenants. It runs in the background behind other work, so it can take a while to finish"
+                }
+                return ([HttpResponseContext]@{
+                        StatusCode = [HttpStatusCode]::OK
+                        Body       = @{
+                            Results  = $Message
+                            Metadata = @{ QueueId = $Run.QueueId; InstanceId = $Run.InstanceId }
+                        }
+                    })
             }
         }
     } catch {
         $ErrorMessage = Get-CippException -Exception $_
-        Write-LogMessage -API $APIName -tenant $TenantFilter -message "CIPPDB cache admin failed: $($ErrorMessage.NormalizedError)" -sev Error -LogData $ErrorMessage
+        $LogTenant = if ([string]::IsNullOrWhiteSpace($TenantFilter)) { 'AllTenants' } else { $TenantFilter }
+        Write-LogMessage -API $APIName -tenant $LogTenant -message "CIPPDB cache admin failed: $($ErrorMessage.NormalizedError)" -sev Error -LogData $ErrorMessage
         return ([HttpResponseContext]@{
-                StatusCode = [HttpStatusCode]::BadRequest
+                StatusCode = Get-CippErrorStatusCode -ErrorRecord $_
                 Body       = @{ Results = $ErrorMessage.NormalizedError }
             })
     }

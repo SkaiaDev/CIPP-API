@@ -10,9 +10,12 @@ function Get-NormalizedError {
     )
 
     #Check if the message is valid JSON.
-    try {
-        $JSONMsg = $message | ConvertFrom-Json
-    } catch {
+    $JSONMsg = $null
+    if ($message -and $message.TrimStart().StartsWith('{')) {
+        try {
+            $JSONMsg = $message | ConvertFrom-Json
+        } catch {
+        }
     }
     #if the message is valid JSON, there can be multiple fields in which the error resides. These are:
     # $message.error.Innererror.Message
@@ -21,7 +24,9 @@ function Get-NormalizedError {
     # $message.error.innererror.internalException.message
 
     #We need to check if the message is in one of these fields, and if so, return it.
-    if ($JSONMsg.error.innererror.message) {
+    if ($JSONMsg.error.innererror.message -like '*See details*' -and $JSONMsg.error.innererror.details.message) {
+        $message = $JSONMsg.error.innererror.details.message -join ' '
+    } elseif ($JSONMsg.error.innererror.message) {
         Write-Information "innererror.message found: $($JSONMsg.error.innererror.message)"
         $message = $JSONMsg.error.innererror.message
     } elseif ($JSONMsg.error.message) {
@@ -59,6 +64,7 @@ function Get-NormalizedError {
         '*AppLifecycle_2210*' { 'Failed to call Intune APIs: Does the tenant have a license available?' }
         '*One or more added object references already exist for the following modified properties:*' { 'This user is already a member of this group.' }
         '*Microsoft.Exchange.Management.Tasks.MemberAlreadyExistsException*' { 'This user is already a member of this group.' }
+        '*NoSharingHandlerFoundException*' { 'External calendar sharing is turned off in this Tenant' }
         '*The property value exceeds the maximum allowed size (64KB)*' { 'One of the values exceeds the maximum allowed size (64KB).' }
         '*Unable to initialize the authorization context*' { 'Your GDAP configuration does not allow us to write to this tenant, please check your group mappings and tenant onboarding.' }
         '*Providers.Common.V1.CoreException*' { '403 (Access Denied) - We cannot connect to this tenant.' }

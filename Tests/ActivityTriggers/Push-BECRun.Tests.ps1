@@ -24,14 +24,14 @@ BeforeAll {
     function Get-CIPPBecMessageTrace { param($TenantFilter, $SenderAddress, $RecipientAddress, $StartDate, $EndDate, $Anchor, $PageSize, $MaxPages) }
     # Full-scope collectors
     function Get-CIPPBecMailboxInventory { param($TenantFilter, $UserPrincipalName, $Heuristics, $AcceptedDomains) }
-    function Get-CIPPBecUserGrants { param($TenantFilter, $UserId, $Heuristics, $RogueAppFeed, $StartDate) }
+    function Get-CIPPBecUserGrants { param($TenantFilter, $UserId, $Heuristics, $RogueAppFeed, $StartDate, $EndDate) }
     function Get-CIPPBecTransportRules { param($TenantFilter, $StartDate, $EndDate, $Heuristics, $Anchor) }
     function Get-CIPPBecReceivedMailFindings { param($TenantFilter, $UserPrincipalName, $StartDate, $EndDate, $Heuristics, $AcceptedDomains, $Anchor, [switch]$IncludeDefender) }
-    function Get-CIPPBecDirectoryAudits { param($TenantFilter, $UserId, $StartDate, $Heuristics, $Cap) }
-    function Get-CIPPBecRegisteredDevices { param($TenantFilter, $UserId, $StartDate) }
-    function Get-CIPPBecNonInteractiveSignIns { param($TenantFilter, $UserId, $UsageLocation, $StartDate) }
+    function Get-CIPPBecDirectoryAudits { param($TenantFilter, $UserId, $StartDate, $EndDate, $Heuristics, $Cap) }
+    function Get-CIPPBecRegisteredDevices { param($TenantFilter, $UserId, $StartDate, $EndDate) }
+    function Get-CIPPBecNonInteractiveSignIns { param($TenantFilter, $UserId, $UsageLocation, $StartDate, $EndDate) }
     function Get-CIPPBecMailActivity { param($TenantFilter, $UserPrincipalName, $StartDate, $EndDate, $Heuristics, $Anchor) }
-    function Get-CIPPBecRiskState { param($TenantFilter, $UserId, $StartDate, $Cap) }
+    function Get-CIPPBecRiskState { param($TenantFilter, $UserId, $StartDate, $EndDate, $Cap) }
     function Get-CIPPBecRogueAppFeed { }
     function Get-CIPPPartnerUserLookup { @{} }
     # The IP analysis has its own suite; here it only has to be wired in and its verdicts stamped.
@@ -45,8 +45,9 @@ BeforeAll {
     function Add-CIPPAzDataTableEntity { param($TableName, $Entity, [switch]$Force, $OperationType) }
     function Get-CIPPAzDataTableEntity { param($TableName, $Filter, $Property, $First) }
     function Remove-CIPPAzDataTableEntity { param($TableName, $Entity, [switch]$Force) }
-    function Invoke-CIPPBecIPAnalysis { param($TenantFilter, $UserId, $UserPrincipalName, $Results, $Heuristics, $WindowStart, $UsageLocation, $Anchor, $Baseline, $KnownPeers, $Overrides, $ExtraPeers, $TechnicianIPs, [switch]$SampleColleagues) }
+    function Invoke-CIPPBecIPAnalysis { param($TenantFilter, $UserId, $UserPrincipalName, $Results, $Heuristics, $WindowStart, $UsageLocation, $Anchor, $Baseline, $KnownPeers, $Overrides, $ExtraPeers, $TechnicianIPs, $TravelWindows, [switch]$SampleColleagues, [switch]$SkipPeerLookup) }
 
+    Add-Type -Path (Join-Path $RepoRoot 'Shared/CIPPSharp/bin/CIPPSharp.dll')
     # Real pieces under test alongside the run
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/BEC/ConvertTo-CIPPBecHostAddress.ps1')
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/AuditLogs/Resolve-CIPPAuditActor.ps1')
@@ -54,7 +55,10 @@ BeforeAll {
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/BEC/New-CIPPBecCollectorResult.ps1')
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/BEC/New-CIPPBecCaseId.ps1')
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/BEC/Get-CIPPBecScore.ps1')
+    . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/BEC/Get-CIPPBecAnalysisWindow.ps1')
+    . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/Tools/Reporting/Format-CippReportDate.ps1')
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/BEC/Get-CIPPBecRunSteps.ps1')
+    . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/BEC/Search-CIPPBecSignIn.ps1')
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/BEC/Get-CIPPBecErrorInfo.ps1')
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/BEC/Set-CIPPBecIPVerdictStamp.ps1')
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/BEC/Find-CIPPBecApprovedTravel.ps1')
@@ -87,7 +91,9 @@ Describe 'Push-BECRun' {
         Mock Write-LogMessage { }
         Mock Set-CippBecCaseContext { }
         $script:StateRows = [System.Collections.Generic.List[object]]::new()
+        $script:StateWrites = [System.Collections.Generic.List[object]]::new()
         Mock Add-CIPPAzDataTableEntity {
+            $script:StateWrites.Add([pscustomobject]@{ RowKey = $Entity.RowKey; Names = @(($Entity.Data | ConvertFrom-Json).PSObject.Properties.Name) })
             foreach ($Old in @($script:StateRows | Where-Object { $_.PartitionKey -eq $Entity.PartitionKey -and $_.RowKey -eq $Entity.RowKey })) { $null = $script:StateRows.Remove($Old) }
             $script:StateRows.Add([pscustomobject]$Entity)
         }
@@ -133,6 +139,11 @@ Describe 'Push-BECRun' {
                     'IntuneDevices' { [pscustomobject]@{ id = 'IntuneDevices'; status = 403; body = [pscustomobject]@{ error = [pscustomobject]@{ message = 'No Intune licence' } } } }
                     'SuspectUser' { [pscustomobject]@{ id = 'SuspectUser'; status = 200; body = [pscustomobject]@{ id = 'user-guid'; displayName = 'Victim'; userPrincipalName = 'victim@contoso.com'; usageLocation = 'NL'; country = 'Netherlands' } } }
                     'MaliciousSPs*' { [pscustomobject]@{ id = $Request.id; status = 200; body = [pscustomobject]@{ value = @() } } }
+                    # the user's sign-ins, read in 7-day slices: the row sits in the newest slice
+                    's[0-9]*' {
+                        $Rows = @(if ($Request.url -like '*signIns*' -and $Request.id -eq "s$(@($Requests).Count - 1)") { [pscustomobject]@{ id = 's1'; createdDateTime = '2026-08-19T03:00:00Z'; resourceDisplayName = 'Office 365 Exchange Online'; clientAppUsed = 'Browser'; conditionalAccessStatus = 'success'; status = [pscustomobject]@{ errorCode = 0 }; ipAddress = '203.0.113.10'; location = [pscustomobject]@{ countryOrRegion = 'NG'; city = 'Lagos' } } })
+                        [pscustomobject]@{ id = $Request.id; status = 200; body = [pscustomobject]@{ value = $Rows } }
+                    }
                 }
             }
         }
@@ -168,8 +179,57 @@ Describe 'Push-BECRun' {
         Mock Get-CIPPBecBlastRadius { $script:BlastPeers = $Peers; New-CIPPBecCollectorResult -Data @([pscustomobject]@{ UserPrincipalName = 'cfo@contoso.com'; Reached = $false }) }
         Mock Get-CIPPBecMailActivity { $R = Empty; $R | Add-Member -NotePropertyName Summary -NotePropertyValue ([pscustomobject]@{ HardDeleteExceeded = $false }) -Force; $R }
         Mock Get-CIPPBecRiskState { New-CIPPBecCollectorResult -Data ([pscustomobject]@{ Listed = $false; Detections = @() }) -Count 0 }
-        Mock Get-CIPPBecRogueAppFeed { [pscustomobject]@{ Apps = @{}; HuntressAvailable = $false } }
+        Mock Get-CIPPBecRogueAppFeed { [pscustomobject]@{ Apps = @{} } }
         Mock Get-CIPPPartnerUserLookup { @{ '0123abcd-4567-4890-8abc-def012345678' = @{ userPrincipalName = 'tech@msp.example' } } }
+    }
+
+    It 'looks up the other accounts on the addresses in a step of its own, on the first step''s baseline' {
+        $script:AnalysisCalls = [System.Collections.Generic.List[object]]::new()
+        Mock Invoke-CIPPBecIPAnalysis {
+            $script:AnalysisCalls.Add([pscustomobject]@{ Skip = $SkipPeerLookup.IsPresent; Sample = $SampleColleagues.IsPresent; Baseline = $Baseline })
+            [pscustomobject]@{
+                Baseline    = New-CIPPBecCollectorResult -Data ([pscustomobject]@{ Successful = 12 }) -Count 12
+                Guidance    = Empty
+                PeersResult = New-CIPPBecCollectorResult -Data @([pscustomobject]@{ IP = '203.0.113.10' })
+                Peers       = @{ '203.0.113.10' = [pscustomobject]@{ IP = '203.0.113.10'; OtherUsers = 0 } }
+                Geo         = @{}
+                Verdicts    = @([pscustomobject]@{ IP = '203.0.113.10'; Verdict = $(if ($SkipPeerLookup) { 'Suspicious' } else { 'LikelyAttacker' }) })
+                Events      = @()
+            }
+        }
+        Invoke-BecRun -Item $script:Item
+        $script:AnalysisCalls.Count | Should -Be 2
+        $script:AnalysisCalls[0].Skip | Should -BeTrue
+        $script:AnalysisCalls[0].Sample | Should -BeFalse
+        $script:AnalysisCalls[1].Skip | Should -BeFalse
+        $script:AnalysisCalls[1].Sample | Should -BeTrue
+        $script:AnalysisCalls[1].Baseline.Successful | Should -Be 12 -Because 'the lookup step re-uses the saved baseline'
+        $script:Saved.Results.IPVerdicts[0].Verdict | Should -Be 'LikelyAttacker' -Because 'the lookup step''s verdicts replace the first pass'
+        @($script:Saved.Results.IPPeers).Count | Should -Be 1
+    }
+
+    It 'stamps the verdict and location on sign-ins saved without those fields, as an older run left them' {
+        Mock Get-CIPPBecNonInteractiveSignIns { New-CIPPBecCollectorResult -Data @([pscustomobject]@{ id = 'n1'; CreatedDateTime = '2026-08-19T04:00:00Z'; Status = 'Success'; IPAddress = '203.0.113.10'; Country = 'NG' }) }
+        Invoke-BecRun -Item $script:Item
+        $R = $script:Saved.Results
+        $R.NonInteractiveSignIns[0].IPVerdict | Should -Be 'LikelyAttacker'
+        $R.NonInteractiveSignIns[0].ForeignLocation | Should -BeTrue -Because 'NG is outside the user''s NL usage location'
+        $R.SuspectUserSignIns[0].ForeignLocation | Should -BeTrue
+        $R.LocationAnalysis.ForeignNonInteractiveSignInCount | Should -Be 1
+    }
+
+    It 'keeps the first verdicts when the other-account lookup fails' {
+        Mock Invoke-CIPPBecIPAnalysis {
+            if ($SampleColleagues) { throw 'The request to graph timed out after 100s.' }
+            [pscustomobject]@{ Baseline = (Empty); Guidance = (Empty); PeersResult = (Empty); Peers = @{}; Geo = @{}; Events = @(); Verdicts = @([pscustomobject]@{ IP = '203.0.113.10'; Verdict = 'Suspicious' }) }
+        }
+        Invoke-BecRun -Item $script:Item
+        $script:Saved.Properties.Status | Should -Be 'Completed'
+        $script:Saved.Results.IPVerdicts[0].Verdict | Should -Be 'Suspicious'
+        $script:Saved.Results.SuspectUserSignIns[0].IPVerdict | Should -Be 'Suspicious' -Because 'the rows keep the first step''s stamps'
+        $script:Saved.Results.Completeness.IPVerdicts.Complete | Should -BeTrue
+        $script:Saved.Results.Completeness.IPPeers.Complete | Should -BeFalse
+        $script:Saved.Results.Completeness.IPPeers.Error | Should -Not -BeNullOrEmpty
     }
 
     It 'runs every collector (a legacy Scope on the queue item is ignored), flattens their data and scores the signals' {
@@ -212,6 +272,7 @@ Describe 'Push-BECRun' {
         $R.IPTechnicians[0].By | Should -Be 'tech@msp.com'
         $R.InboxRuleChanges[0].IPVerdict | Should -Be 'LikelyAttacker'
         $R.SuspectUserSignIns[0].IPVerdict | Should -Be 'LikelyAttacker'
+        @($script:StateWrites | Where-Object { $_.Names -contains 'SuspectUserSignIns' -or $_.Names -contains 'NonInteractiveSignIns' }).RowKey | Should -Be @('02-SignIns', '10-Directory') -Because 'the sign-ins are saved once, not again with their verdict stamps'
         $R.Completeness.SignInBaseline.Complete | Should -BeTrue
         $R.Completeness.IPVerdicts.Count | Should -Be 1
         # the attacker-activity pass gets the verdicts, the raw mailbox records and the known subjects
@@ -288,7 +349,7 @@ Describe 'Push-BECRun' {
         $R.Completeness.'Tenant users, MFA methods and applications'.Error | Should -Match 'bulk blew up'
         $R.UserGrants[0].Risk | Should -Be 'CatalogMatch' -Because 'the phases after the failed one still ran'
         $script:Saved.Properties.IncompleteCount | Should -BeGreaterThan 0
-        Should -Invoke Set-CippBecCaseContext -Times 14 -ParameterFilter { [string]::IsNullOrEmpty($CaseId) }
+        Should -Invoke Set-CippBecCaseContext -Times 15 -ParameterFilter { [string]::IsNullOrEmpty($CaseId) }
     }
 
     It 'fails the run when the last phase (score and report) fails' {
@@ -309,14 +370,14 @@ Describe 'Push-BECRun' {
     }
 
     Context 'live progress (the async-deployment job the page polls)' {
-        It 'creates the job when the queue did not, marks the run Running, walks each of the fourteen phases running then done, and ends succeeded' {
+        It 'creates the job when the queue did not, marks the run Running, walks each of the fifteen phases running then done, and ends succeeded' {
             Invoke-BecRun -Item $script:Item
-            Should -Invoke New-CIPPAsyncDeployment -Times 1 -ParameterFilter { $JobId -eq 'BEC-20260820120000-test01' -and $Names -contains 'victim@contoso.com' -and @($StepTitles).Count -eq 14 -and $Source -eq 'BEC' }
+            Should -Invoke New-CIPPAsyncDeployment -Times 1 -ParameterFilter { $JobId -eq 'BEC-20260820120000-test01' -and $Names -contains 'victim@contoso.com' -and @($StepTitles).Count -eq 15 -and $Source -eq 'BEC' }
             Should -Invoke Set-CIPPBecReport -Times 1 -ParameterFilter { $Properties.Status -eq 'Running' -and $Properties.StartedAt }
             @($script:StatusCalls.Status) | Should -Be @('running', 'succeeded')
             $script:StatusCalls[-1].Logs | Should -Match 'threat level High'
-            @(($script:StepCalls | Where-Object { $_.Status -eq 'running' }).Index) | Should -Be @(0..13) -Because 'the phases run in order'
-            @(($script:StepCalls | Where-Object { $_.Status -eq 'succeeded' }).Index) | Should -Be @(0..13)
+            @(($script:StepCalls | Where-Object { $_.Status -eq 'running' }).Index) | Should -Be @(0..14) -Because 'the phases run in order'
+            @(($script:StepCalls | Where-Object { $_.Status -eq 'succeeded' }).Index) | Should -Be @(0..14)
             ($script:StepCalls | Where-Object { $_.Status -eq 'succeeded' })[-1].Message | Should -Match '^Threat level High'
             @($script:StepCalls | Where-Object { $_.Status -eq 'failed' }).Count | Should -Be 0
             $script:StepCalls | ForEach-Object { $_.JobId | Should -Be 'BEC-20260820120000-test01'; $_.Name | Should -Be 'victim@contoso.com' }
@@ -335,7 +396,7 @@ Describe 'Push-BECRun' {
         It 'recreates the job at start so a Craft retry shows a clean progression instead of the dead attempt''s steps' {
             Mock Get-CIPPAsyncDeployment { @([pscustomobject]@{ Name = 'victim@contoso.com'; Status = 'running'; Steps = @([pscustomobject]@{ Title = 'x'; Status = 'succeeded'; Message = 'Done' }); Logs = '' }) }
             Invoke-BecRun -Item $script:Item
-            Should -Invoke New-CIPPAsyncDeployment -Times 1 -ParameterFilter { $JobId -eq 'BEC-20260820120000-test01' -and @($StepTitles).Count -eq 14 }
+            Should -Invoke New-CIPPAsyncDeployment -Times 1 -ParameterFilter { $JobId -eq 'BEC-20260820120000-test01' -and @($StepTitles).Count -eq 15 }
             @($script:StatusCalls.Status) | Should -Be @('running', 'succeeded')
         }
 
@@ -413,6 +474,95 @@ Describe 'Push-BECRun' {
         $script:Saved.Properties.Status | Should -Be 'Completed'
     }
 
+    It 'uses the 30-day window in a tenant with Entra ID P1 or P2, whatever the user holds' {
+        Mock Get-CIPPTenantCapabilities { [pscustomobject]@{ AAD_PREMIUM = $true } }
+        Invoke-BecRun -Item $script:Item
+        $script:Saved.Results.AnalysisWindowDays | Should -Be 30
+        Should -Invoke Get-CIPPBecMessageTrace -ParameterFilter { ($EndDate - $StartDate).TotalDays -eq 30 }
+        Should -Invoke New-GraphGetRequest -Times 0 -ParameterFilter { $uri -like '*assignedPlans*' }
+    }
+
+    It 'keeps the 7-day window for a tenant without Entra ID P1/P2 or a failed plan read' {
+        Mock Get-CIPPTenantCapabilities { [pscustomobject]@{ INTUNE_A = $true } }
+        Invoke-BecRun -Item $script:Item
+        $script:Saved.Results.AnalysisWindowDays | Should -Be 7
+
+        Mock Get-CIPPTenantCapabilities { throw 'CacheCapabilities unavailable' }
+        Invoke-BecRun -Item $script:Item
+        $script:Saved.Results.AnalysisWindowDays | Should -Be 7
+    }
+
+    It 'uses the window the technician chose (1-30 days) when the licence covers it' {
+        Mock Get-CIPPTenantCapabilities { [pscustomobject]@{ AAD_PREMIUM_P2 = $true } }
+        Invoke-BecRun -Item ($script:Item + @{ WindowDays = 14 })
+        $script:Saved.Results.AnalysisWindowDays | Should -Be 14
+        $script:Saved.Results.AnalysisWindowNote | Should -BeNullOrEmpty
+        Should -Invoke Get-CIPPBecMessageTrace -ParameterFilter { ($EndDate - $StartDate).TotalDays -eq 14 }
+        Invoke-BecRun -Item ($script:Item + @{ WindowDays = '3' })
+        $script:Saved.Results.AnalysisWindowDays | Should -Be 3 -Because 'a queue item carries the number as text'
+    }
+
+    It 'reads the whole chosen window in a tenant without Entra ID P1/P2 and notes the log limit' {
+        Mock Get-CIPPTenantCapabilities { [pscustomobject]@{ INTUNE_A = $true } }
+        Invoke-BecRun -Item ($script:Item + @{ WindowDays = 14 })
+        $R = $script:Saved.Results
+        $R.AnalysisWindowDays | Should -Be 14
+        $R.AnalysisWindowNote | Should -Be 'Directory audit logs only go back 7 days and sign-in logs are unavailable: this tenant has no Entra ID P1/P2 license'
+        $R.Completeness.SignIns.Skipped | Should -BeFalse -Because 'sign-ins that did come back are kept'
+        $R.Completeness.NonInteractiveSignIns.Skipped | Should -BeTrue -Because 'an empty sign-in search is not a clean result without the license'
+        $R.Completeness.NonInteractiveSignIns.Requirement | Should -Be 'requires Entra ID P1/P2 (sign-in logs)'
+        Should -Invoke Get-CIPPBecMessageTrace -ParameterFilter { [Math]::Round(($EndDate - $StartDate).TotalDays, 2) -eq 14 }
+
+        Invoke-BecRun -Item ($script:Item + @{ WindowDays = 5 })
+        $script:Saved.Results.AnalysisWindowNote | Should -BeNullOrEmpty -Because 'the logs cover a window inside the limit'
+    }
+
+    It 'notes nothing after a failed plan read' {
+        Mock Get-CIPPTenantCapabilities { throw 'CacheCapabilities unavailable' }
+        Invoke-BecRun -Item ($script:Item + @{ WindowDays = 14 })
+        $script:Saved.Results.AnalysisWindowDays | Should -Be 14
+        $script:Saved.Results.AnalysisWindowNote | Should -BeNullOrEmpty
+    }
+
+    It 'runs an hour preset over exactly those hours and stores the exact window' {
+        Invoke-BecRun -Item ($script:Item + @{ WindowHours = 4 })
+        $R = $script:Saved.Results
+        $R.AnalysisWindowKind | Should -Be 'Hours'
+        $R.AnalysisWindowDays | Should -Be 1 -Because 'old consumers still read a whole number of days'
+        $R.AnalysisWindowNote | Should -BeNullOrEmpty
+        [Math]::Round((([datetime]$R.AnalysisWindowEnd) - ([datetime]$R.AnalysisWindowStart)).TotalHours, 2) | Should -Be 4
+        Should -Invoke Get-CIPPBecMessageTrace -ParameterFilter { [Math]::Round(($EndDate - $StartDate).TotalHours, 2) -eq 4 }
+        Should -Invoke Search-CIPPBecAuditLog -ParameterFilter { [Math]::Round(($EndDate - $StartDate).TotalHours, 2) -eq 4 }
+    }
+
+    It 'runs a custom range ending in the past and bounds every collector by its end' {
+        $From = [datetime]::UtcNow.AddDays(-3).AddHours(-2)
+        $To = [datetime]::UtcNow.AddDays(-2)
+        Invoke-BecRun -Item ($script:Item + @{ WindowStart = $From.ToString('o'); WindowEnd = $To.ToString('o') })
+        $R = $script:Saved.Results
+        $R.AnalysisWindowKind | Should -Be 'Custom'
+        $R.AnalysisWindowNote | Should -BeNullOrEmpty
+        ([datetime]$R.AnalysisWindowStart).ToUniversalTime().ToString('o') | Should -Be $From.ToString('o')
+        ([datetime]$R.AnalysisWindowEnd).ToUniversalTime().ToString('o') | Should -Be $To.ToString('o')
+        $R.AnalysisWindowDays | Should -Be 2
+        Should -Invoke Get-CIPPBecMessageTrace -ParameterFilter { $EndDate -eq $To -and $StartDate -eq $From }
+        foreach ($Collector in 'Get-CIPPBecDirectoryAudits', 'Get-CIPPBecRegisteredDevices', 'Get-CIPPBecNonInteractiveSignIns', 'Get-CIPPBecUserGrants') {
+            Should -Invoke $Collector -ParameterFilter { $EndDate -eq $To } -Because "$Collector must not count what happened after the range"
+        }
+        Should -Invoke New-GraphBulkRequest -ParameterFilter { @($Requests | Where-Object { $_.id -eq 'NewSPs' -and $_.url -like "*createdDateTime le $($To.ToString('yyyy-MM-ddTHH:mm:ssZ'))*" }).Count -eq 1 }
+    }
+
+    It 'falls back to the licence-based window when the chosen one is out of range or not a number' {
+        Mock Get-CIPPTenantCapabilities { [pscustomobject]@{ AAD_PREMIUM_P2 = $true } }
+        Invoke-BecRun -Item ($script:Item + @{ WindowDays = 45 })
+        $script:Saved.Results.AnalysisWindowDays | Should -Be 30
+        Invoke-BecRun -Item ($script:Item + @{ WindowDays = 0 })
+        $script:Saved.Results.AnalysisWindowDays | Should -Be 30
+        Invoke-BecRun -Item ($script:Item + @{ WindowDays = 'soon' })
+        $script:Saved.Results.AnalysisWindowDays | Should -Be 30
+        $script:Saved.Results.AnalysisWindowNote | Should -BeNullOrEmpty
+    }
+
     It 'classifies a user without a mailbox as skipped mailbox checks, not failed ones' {
         Mock Get-CIPPBecMailboxInventory { $E = New-CIPPBecCollectorResult -Data @() -Error 'Get-Mailbox: Ex41BAF5|Microsoft.Exchange.Configuration.Tasks.ManagementObjectNotFoundException|The specified mailbox doesn''t exist.'; [pscustomobject]@{ MailboxState = $E; Delegations = $E; AddIns = $E } }
         Invoke-BecRun -Item $script:Item
@@ -440,6 +590,44 @@ Describe 'Push-BECRun' {
         $Rule.RiskReasons | Should -Contain 'Forwards or redirects mail to an external address'
         $Rule.RiskReasons | Should -Contain 'Deletes messages'
         $Rule.RiskReasons | Should -Contain 'Acts on all incoming mail'
+    }
+
+    It 'keeps a disabled suspicious rule in the report but does not score it as a current rule' {
+        Mock New-ExoRequest {
+            switch ($cmdlet) {
+                'Get-AdminAuditLogConfig' { [pscustomobject]@{ UnifiedAuditLogIngestionEnabled = $true } }
+                'Get-InboxRule' { [pscustomobject]@{ Name = 'old forwarder'; Identity = 'r10'; Enabled = $false; ForwardTo = @('attacker@evil.example'); DeleteMessage = $true } }
+                'Get-MailboxJunkEmailConfiguration' { [pscustomobject]@{ TrustedSendersAndDomains = @(); BlockedSendersAndDomains = @() } }
+                'Get-AcceptedDomain' { [pscustomobject]@{ DomainName = 'contoso.com' } }
+                default { @() }
+            }
+        }
+        Invoke-BecRun -Item ($script:Item + @{ Scope = 'Full' })
+        $Rule = @($script:Saved.Results.NewRules)[0]
+        $Rule.Suspicious | Should -BeTrue -Because 'the content is still suspicious'
+        $Rule.Risk | Should -Be 'High' -Because 'Risk describes the content; Enabled carries the state'
+        $Rule.Enabled | Should -BeFalse
+        $R = $script:Saved.Results
+        ($R.Score.Breakdown | Where-Object { $_.Signal -eq 'SuspiciousRules' }).Applied | Should -BeFalse
+        ($R.Score.Breakdown | Where-Object { $_.Signal -eq 'NewRules' }).Applied | Should -BeFalse
+    }
+
+    It 'marks a rule recently changed when Enable-InboxRule re-enabled it in the window' {
+        Mock New-ExoRequest {
+            switch ($cmdlet) {
+                'Get-AdminAuditLogConfig' { [pscustomobject]@{ UnifiedAuditLogIngestionEnabled = $true } }
+                'Get-InboxRule' { [pscustomobject]@{ Name = 'Old forwarder'; Identity = 'r11'; Enabled = $true; ForwardTo = @('attacker@evil.example') } }
+                'Get-MailboxJunkEmailConfiguration' { [pscustomobject]@{ TrustedSendersAndDomains = @(); BlockedSendersAndDomains = @() } }
+                'Get-AcceptedDomain' { [pscustomobject]@{ DomainName = 'contoso.com' } }
+                default { @() }
+            }
+        }
+        Mock Search-CIPPBecAuditLog -ParameterFilter { $Operations -contains 'Enable-InboxRule' } {
+            [pscustomobject]@{ Complete = $true; Cap = $null; Pages = 1; Records = @([pscustomobject]@{ Identity = 'e1'; Operation = 'Enable-InboxRule'; AuditData = [pscustomobject]@{ Operation = 'Enable-InboxRule'; UserId = 'victim@contoso.com'; CreationTime = '2026-08-19T01:00:00Z'; ClientIP = '203.0.113.10'; ObjectId = 'victim@contoso.com\Old forwarder' } }) }
+        }
+        Invoke-BecRun -Item ($script:Item + @{ Scope = 'Full' })
+        $Rule = @($script:Saved.Results.NewRules)[0]
+        $Rule.RecentlyChanged | Should -BeTrue -Because 'Enable-InboxRule carries the rule identity this window'
     }
 
     It 'marks a rule suspicious only when it hides mail with a reason to, not for an ordinary delete or archive rule' {
@@ -478,5 +666,22 @@ Describe 'Push-BECRun' {
         $R.SentMessages[0].ForeignLocation | Should -BeTrue -Because 'the row still says where the address is'
         $R.LocationAnalysis.ForeignSentMessageCount | Should -Be 0
         $R.LocationAnalysis.ForeignRuleChangeCount | Should -Be 0
+    }
+
+    It 'loads every state value a phase reads' {
+        $Ast = [System.Management.Automation.Language.Parser]::ParseFile($FunctionPath.FullName, [ref]$null, [ref]$null)
+        $Lists = $Ast.Find({ param($A) $A -is [System.Management.Automation.Language.AssignmentStatementAst] -and $A.Left.Extent.Text -eq '$StateNames' }, $true)
+        $Phases = $Ast.Find({ param($A) $A -is [System.Management.Automation.Language.SwitchStatementAst] -and $A.Condition.Extent.Text -eq '$Key' -and $A -ne $Lists.Right.Find({ param($B) $B -is [System.Management.Automation.Language.SwitchStatementAst] }, $true) }, $true)
+        foreach ($Step in @(Get-CIPPBecRunSteps).Key | Where-Object { $_ -notin @('AuditLog', 'Score') }) {
+            $Key = $Step
+            $Loaded = @(& ([scriptblock]::Create($Lists.Right.Extent.Text)))
+            $Clause = @($Phases.Clauses | Where-Object { $_.Item1.Extent.Text -eq "'$Step'" -or ($_.Item1.Extent.Text -like '{*' -and (& ([scriptblock]::Create($_.Item1.Extent.Text.Trim('{', '}').Replace('$_', '$Key'))))) })
+            $Clause.Count | Should -Be 1 -Because "phase $Step has one clause"
+            $Reads = @($Clause[0].Item2.FindAll({ param($A)
+                        ($A -is [System.Management.Automation.Language.MemberExpressionAst] -and $A.Expression.Extent.Text -eq '$State') -or
+                        ($A -is [System.Management.Automation.Language.CommandAst] -and $A.CommandElements[0].Extent.Text -eq '$Rows')
+                    }, $true) | ForEach-Object { if ($_ -is [System.Management.Automation.Language.MemberExpressionAst]) { $_.Member.Value } else { $_.CommandElements[1].Value } })
+            foreach ($Read in $Reads) { $Loaded | Should -Contain $Read -Because "phase $Step reads $Read" }
+        }
     }
 }

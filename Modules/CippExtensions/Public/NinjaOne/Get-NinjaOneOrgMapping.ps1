@@ -19,6 +19,7 @@ function Get-NinjaOneOrgMapping {
                     TenantDomain    = $Tenant.defaultDomainName
                     IntegrationId   = $Mapping.IntegrationId
                     IntegrationName = $Mapping.IntegrationName
+                    SyncPasswords   = $Mapping.SyncPasswords -ne $false
                 }
             }
         }
@@ -26,7 +27,7 @@ function Get-NinjaOneOrgMapping {
 
         #Get available Ninja clients
         $Table = Get-CIPPTable -TableName Extensionsconfig
-        $Configuration = ((Get-AzDataTableEntity @Table).config | ConvertFrom-Json -ea stop).NinjaOne
+        $Configuration = ((Get-CIPPAzDataTableEntity @Table).config | ConvertFrom-Json -ea stop).NinjaOne
 
 
         $Token = Get-NinjaOneToken -configuration $Configuration

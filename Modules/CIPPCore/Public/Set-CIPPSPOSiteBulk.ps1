@@ -7,8 +7,8 @@ function Set-CIPPSPOSiteBulk {
     Batched counterpart to Set-CIPPSPOSite. SharePoint executes each site's Update serially inside a
     single ProcessQuery (and caps a few per request), so batching into one request gives no speedup;
     the win is CONCURRENCY. This builds one per-site ProcessQuery (identical shape to Set-CIPPSPOSite)
-    and hands them all to CIPP.CIPPRestClient.SendConcurrent, which fans them out asynchronously in
-    .NET (bounded by MaxConcurrency and the SPO admin host's connection-pool cap) with Retry-After /
+    and hands them all to CIPP.CIPPRestClient.SendConcurrent, which fans them out asynchronously in .NET
+    (bounded by MaxConcurrency and the SPO admin host's connection-pool cap) with Retry-After /
     backoff on 429. The SPO admin token is acquired once and reused across every request.
 
     Returns one object per site: @{ SiteUrl; Success; Error }. A single site's failure never aborts
@@ -53,6 +53,7 @@ function Set-CIPPSPOSiteBulk {
     $TokenSplat = @{ tenantid = $TenantFilter; scope = "$AdminUrl/.default" }
     if ($UseCertificate) { $TokenSplat['AsApp'] = $true; $TokenSplat['UseCertificate'] = $true }
     $Authorization = (Get-GraphToken @TokenSplat).Authorization
+    $UserAgent = Get-CippUserAgent -SharePoint
 
     $AllowedTypes = @('Boolean', 'String', 'Int32', 'Int64')
     $EnumProperties = @('SharingCapability', 'DefaultSharingLinkType', 'DefaultLinkPermission', 'SharingDomainRestrictionMode', 'ConditionalAccessPolicy')
@@ -91,6 +92,7 @@ function Set-CIPPSPOSiteBulk {
         $Headers = [System.Collections.Generic.Dictionary[string, string]]::new()
         $Headers['Authorization'] = $Authorization
         $Headers['Accept'] = 'application/json;odata=verbose'
+        $Headers['User-Agent'] = $UserAgent
         $Request.Headers = $Headers
 
         $Requests.Add($Request)
@@ -101,7 +103,7 @@ function Set-CIPPSPOSiteBulk {
 
     if (-not $PSCmdlet.ShouldProcess("$($Requests.Count) sites", 'Set Site Properties (bulk)')) { return @() }
 
-    $Results = [CIPP.CIPPRestClient]::SendConcurrent($Requests, $MaxConcurrency, $MaxRetries)
+    $Results = [CIPP.CIPPRestClient]::SendConcurrent($Requests, $MaxConcurrency, $MaxRetries, ($PSCmdlet.PipelineStopToken ?? $global:CraftPipelineStopToken))
 
     @(foreach ($Result in $Results) {
             $Site = $RequestSites[$Result.Index]

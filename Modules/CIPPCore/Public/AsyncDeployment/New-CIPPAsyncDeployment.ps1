@@ -32,6 +32,9 @@ function New-CIPPAsyncDeployment {
     .PARAMETER TaskId
     The ScheduledTasks RowKey behind the row(s), when the work runs as a scheduled task. Stored on
     the row so the UI can offer a re-run through the scheduler.
+
+    .FUNCTIONALITY
+    Internal
     #>
     [CmdletBinding()]
     param(
@@ -69,8 +72,9 @@ function New-CIPPAsyncDeployment {
             }
         ))
 
+    Add-CIPPRealtimeWatch -JobId $JobId
     foreach ($Name in $Names) {
-        Add-CIPPAzDataTableEntity @Table -Entity @{
+        $Row = @{
             PartitionKey = [string]$JobId
             RowKey       = [string]$Name
             Source       = [string]$Source
@@ -79,7 +83,9 @@ function New-CIPPAsyncDeployment {
             TaskId       = [string]$TaskId
             TenantFilter = [string]$TenantFilter
             Logs         = ''
-        } -Force
+        }
+        Add-CIPPAzDataTableEntity @Table -Entity $Row -Force
+        Send-CIPPAsyncDeploymentUpdate -JobId $JobId -Row $Row
     }
     return $JobId
 }

@@ -5,13 +5,16 @@ function Update-CIPPDynamicTenantGroups {
     .DESCRIPTION
         This function processes dynamic tenant group rules and updates membership accordingly
     .PARAMETER GroupId
-        The specific group ID to update. If not provided, all dynamic groups will be updated
+        The group IDs to update. If not provided, all dynamic groups will be updated
+    .PARAMETER TenantFilter
+        The customerId of the only tenant to evaluate. Other tenants keep their membership
     .FUNCTIONALITY
         Internal
     #>
     [CmdletBinding()]
     param(
-        [string]$GroupId
+        [string[]]$GroupId,
+        [string]$TenantFilter
     )
 
     try {
@@ -19,19 +22,11 @@ function Update-CIPPDynamicTenantGroups {
         $MembersTable = Get-CippTable -tablename 'TenantGroupMembers'
         $LicenseCacheTable = Get-CippTable -tablename 'cachetenantskus'
 
-        $Skus = Get-CIPPAzDataTableEntity @LicenseCacheTable -Filter "PartitionKey eq 'sku' and Timestamp ge datetime'$( (Get-Date).ToUniversalTime().AddHours(-8).ToString('yyyy-MM-ddTHH:mm:ssZ') )'"
+        $SkuHashtable = $null
 
-        $SkuHashtable = @{}
-        foreach ($Sku in $Skus) {
-            if ($Sku.JSON -and (Test-Json -Json $Sku.JSON -ErrorAction SilentlyContinue)) {
-                $SkuHashtable[$Sku.RowKey] = $Sku.JSON | ConvertFrom-Json
-            }
-        }
-
+        $DynamicGroups = Get-CIPPAzDataTableEntity @GroupTable -Filter "PartitionKey eq 'TenantGroup' and GroupType eq 'dynamic'"
         if ($GroupId) {
-            $DynamicGroups = Get-CIPPAzDataTableEntity @GroupTable -Filter "PartitionKey eq 'TenantGroup' and RowKey eq '$GroupId'"
-        } else {
-            $DynamicGroups = Get-CIPPAzDataTableEntity @GroupTable -Filter "PartitionKey eq 'TenantGroup' and GroupType eq 'dynamic'"
+            $DynamicGroups = @($DynamicGroups).Where({ $_.RowKey -in $GroupId })
         }
 
         if (-not $DynamicGroups) {
@@ -40,11 +35,20 @@ function Update-CIPPDynamicTenantGroups {
         }
 
         $AllTenants = Get-Tenants -IncludeErrors
+        if ($TenantFilter) {
+            $AllTenants = @($AllTenants).Where({ $_.customerId -eq $TenantFilter })
+            if (-not $AllTenants) {
+                # Evaluating nobody would read as 'no longer matches' and remove the tenant
+                Write-LogMessage -API 'TenantGroups' -message "Tenant $TenantFilter was not found, dynamic groups left unchanged" -sev Warning
+                return @{ MembersAdded = 0; MembersRemoved = 0; GroupsProcessed = 0 }
+            }
+        }
         $TotalMembersAdded = 0
         $TotalMembersRemoved = 0
         $GroupsProcessed = 0
         $GdapAgeByCustomer = $null
         $GdapFetchAttempted = $false
+        $MailProviderByCustomer = $null
 
         # Pre-load tenant group memberships for tenantGroupMember rules
         # This creates a cache to avoid repeated table queries during rule evaluation
@@ -72,7 +76,18 @@ function Update-CIPPDynamicTenantGroups {
                 $RequiresCustomVariables = $Rules.property -contains 'customVariable'
                 $RequiresServicePlans = $Rules.property -contains 'availableServicePlan'
                 $RequiresGdapAge = $Rules.property -contains 'gdapRelationshipAge'
+                $RequiresMailProvider = $Rules.property -contains 'mailProvider'
                 Write-Information "Processing $($Rules.Count) rules for group '$($Group.Name)'"
+
+                if ($RequiresLicense -and $null -eq $SkuHashtable) {
+                    $SkuHashtable = @{}
+                    $Skus = Get-CIPPAzDataTableEntity @LicenseCacheTable -Filter "PartitionKey eq 'sku' and Timestamp ge datetime'$( (Get-Date).ToUniversalTime().AddHours(-8).ToString('yyyy-MM-ddTHH:mm:ssZ') )'"
+                    foreach ($Sku in $Skus) {
+                        # A tenant without licences is cached as an empty row
+                        if (-not $Sku.JSON) { $SkuHashtable[$Sku.RowKey] = @(); continue }
+                        try { $SkuHashtable[$Sku.RowKey] = @(($Sku.JSON | ConvertFrom-Json).skuId) } catch { Write-Information "Skipping unreadable licence cache row $($Sku.RowKey)" }
+                    }
+                }
 
                 if ($RequiresGdapAge) {
                     if (-not $GdapFetchAttempted) {
@@ -102,16 +117,36 @@ function Update-CIPPDynamicTenantGroups {
                     }
                 }
 
+                if ($RequiresMailProvider -and $null -eq $MailProviderByCustomer) {
+                    # Default domain's Domain Analyser result per tenant; tenants without one are left unevaluated below
+                    $DomainTable = Get-CippTable -tablename 'Domains'
+                    $DomainRows = Get-CIPPAzDataTableEntity @DomainTable -Filter "PartitionKey eq 'TenantDomains'" -Property 'RowKey', 'TenantGUID', 'TenantDetails', 'DomainAnalyser'
+                    $ProviderMap = @{}
+                    foreach ($DomainRow in $DomainRows) {
+                        if (-not $DomainRow.TenantGUID -or -not $DomainRow.TenantDetails -or -not $DomainRow.DomainAnalyser) { continue }
+                        try {
+                            $DomainDetails = $DomainRow.TenantDetails | ConvertFrom-Json
+                            if ($DomainDetails.IsDefault -ne $true) { continue }
+                            $Provider = [string](($DomainRow.DomainAnalyser | ConvertFrom-Json).MailProvider)
+                        } catch { continue }
+                        if ($Provider) { $ProviderMap[[string]$DomainRow.TenantGUID] = $Provider }
+                    }
+                    $MailProviderByCustomer = $ProviderMap
+                }
+
+                # Tenants whose data could not be read are left out of the evaluation and keep their
+                # current membership: empty data would read as 'has nothing' and move them.
+                $UnevaluatedIds = [System.Collections.Generic.List[string]]::new()
                 $TenantObj = foreach ($Tenant in $AllTenants) {
-                    $LicenseInfo = $null
                     $SKUId = @()
                     $ServicePlans = @()
                     $TenantVariables = @{}
+                    $FetchFailed = $false
 
                     if ($RequiresLicense) {
                         if ($SkuHashtable.ContainsKey($Tenant.customerId)) {
                             Write-Information "Using cached licenses for tenant $($Tenant.defaultDomainName)"
-                            $LicenseInfo = $SkuHashtable[$Tenant.customerId]
+                            $SKUId = $SkuHashtable[$Tenant.customerId]
                         } else {
                             Write-Information "Fetching licenses for tenant $($Tenant.defaultDomainName)"
                             try {
@@ -123,7 +158,10 @@ function Update-CIPPDynamicTenantGroups {
                                     JSON         = [string]($LicenseInfo | ConvertTo-Json -Depth 5 -Compress)
                                 }
                                 Add-CIPPAzDataTableEntity @LicenseCacheTable -Entity $CacheEntity -Force
+                                $SKUId = @($LicenseInfo.skuId)
+                                $SkuHashtable[$Tenant.customerId] = $SKUId
                             } catch {
+                                $FetchFailed = $true
                                 Write-LogMessage -API 'TenantGroups' -message 'Error getting licenses' -Tenant $Tenant.defaultDomainName -sev Warning -LogData (Get-CippException -Exception $_)
                             }
                         }
@@ -134,19 +172,34 @@ function Update-CIPPDynamicTenantGroups {
                         try {
                             $TenantVariables = Get-CIPPTenantVariables -TenantFilter $Tenant.customerId -IncludeGlobal
                         } catch {
+                            $FetchFailed = $true
                             Write-Information "Error fetching custom variables for tenant $($Tenant.defaultDomainName): $($_.Exception.Message)"
                             Write-LogMessage -API 'TenantGroups' -message 'Error getting tenant variables' -Tenant $Tenant.defaultDomainName -sev Warning -LogData (Get-CippException -Exception $_)
                         }
                     }
 
-                    $SKUId = $LicenseInfo.SKUId ?? @()
                     if ($RequiresServicePlans) {
                         try {
                             $ServicePlans = (Get-CIPPTenantCapabilities -TenantFilter $Tenant.defaultDomainName).psobject.properties.name
                         } catch {
+                            $FetchFailed = $true
                             Write-Information "Error fetching capabilities for tenant $($Tenant.defaultDomainName): $($_.Exception.Message)"
                             Write-LogMessage -API 'TenantGroups' -message 'Error getting tenant capabilities' -Tenant $Tenant.defaultDomainName -sev Warning -LogData (Get-CippException -Exception $_)
                         }
+                    }
+
+                    $MailProvider = $null
+                    if ($RequiresMailProvider) {
+                        if ($MailProviderByCustomer.ContainsKey([string]$Tenant.customerId)) {
+                            $MailProvider = $MailProviderByCustomer[[string]$Tenant.customerId]
+                        } else {
+                            $FetchFailed = $true
+                        }
+                    }
+
+                    if ($FetchFailed) {
+                        $UnevaluatedIds.Add([string]$Tenant.customerId)
+                        continue
                     }
 
                     [pscustomobject]@{
@@ -157,6 +210,7 @@ function Update-CIPPDynamicTenantGroups {
                         servicePlans             = $ServicePlans
                         delegatedPrivilegeStatus = $Tenant.delegatedPrivilegeStatus
                         customVariables          = $TenantVariables
+                        mailProvider             = $MailProvider
                         gdapRelationshipAgeDays  = if ($GdapAgeByCustomer -and $GdapAgeByCustomer.ContainsKey([string]$Tenant.customerId)) { $GdapAgeByCustomer[[string]$Tenant.customerId] } else { $null }
                     }
                 }
@@ -167,8 +221,8 @@ function Update-CIPPDynamicTenantGroups {
                 $WhereConditions = foreach ($rule in $Rules) {
                     $condition = Test-CIPPDynamicGroupFilter -Rule $rule -TenantGroupMembersCache $script:TenantGroupMembersCache
                     if ($null -eq $condition) {
-                        Write-Warning "Skipping invalid rule: $($rule | ConvertTo-Json -Compress)"
-                        continue
+                        # Dropping a rule changes what the others select (wider under AND, narrower under OR)
+                        throw "Invalid rule, skipping this group so existing membership is preserved: $($rule | ConvertTo-Json -Compress)"
                     }
                     $condition
                 }
@@ -187,7 +241,8 @@ function Update-CIPPDynamicTenantGroups {
 
                 if ($Group.ExcludePartnerTenant -eq $true -and $env:TenantID) {
                     $BeforeCount = ($MatchingTenants | Measure-Object).Count
-                    $MatchingTenants = @($MatchingTenants | Where-Object { $_.customerId -ne $env:TenantID })
+                    $PartnerIds = @((Get-CIPPPartnerTenant).RowKey)
+                    $MatchingTenants = @($MatchingTenants | Where-Object { $_.customerId -notin $PartnerIds -and $_.isPartnerTenantRow -ne $true })
                     $RemovedCount = $BeforeCount - ($MatchingTenants | Measure-Object).Count
                     if ($RemovedCount -gt 0) {
                         Write-Information "ExcludePartnerTenant is enabled for group '$($Group.Name)'; removed $RemovedCount partner tenant from results"
@@ -196,12 +251,12 @@ function Update-CIPPDynamicTenantGroups {
 
                 Write-Information "Found $($MatchingTenants.Count) matching tenants for group '$($Group.Name)'"
 
-                $CurrentMembers = @($AllGroupMembers | Where-Object { $_.GroupId -eq $Group.RowKey })
+                $CurrentMembers = @($AllGroupMembers | Where-Object { $_.GroupId -eq $Group.RowKey -and (-not $TenantFilter -or $_.customerId -eq $TenantFilter) })
                 $CurrentMemberIds = $CurrentMembers.customerId
                 $NewMemberIds = $MatchingTenants.customerId
 
                 $ToAdd = $NewMemberIds | Where-Object { $_ -notin $CurrentMemberIds }
-                $ToRemove = $CurrentMemberIds | Where-Object { $_ -notin $NewMemberIds }
+                $ToRemove = $CurrentMemberIds | Where-Object { $_ -notin $NewMemberIds -and $_ -notin $UnevaluatedIds }
 
                 foreach ($TenantId in $ToAdd) {
                     $TenantInfo = $AllTenants | Where-Object { $_.customerId -eq $TenantId }
@@ -227,7 +282,7 @@ function Update-CIPPDynamicTenantGroups {
                 }
 
                 $GroupsProcessed++
-                Write-LogMessage -API 'TenantGroups' -message "Group '$($Group.Name)' updated: +$($ToAdd.Count) members, -$($ToRemove.Count) members" -sev Info
+                Write-LogMessage -API 'TenantGroups' -message "Group '$($Group.Name)' updated: +$($ToAdd.Count) members, -$($ToRemove.Count) members$(if ($UnevaluatedIds.Count) { ", $($UnevaluatedIds.Count) tenants not evaluated (data unavailable)" })" -sev Info
 
             } catch {
                 $ErrorMessage = Get-NormalizedError -Message $_.Exception.Message

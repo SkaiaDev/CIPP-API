@@ -16,17 +16,30 @@ function Invoke-CippTestCISAMSEXO111 {
     )
 
     try {
-        $PresetPolicies = Get-CIPPTestData -TenantFilter $Tenant -Type 'ExoPresetSecurityPolicy'
-
+        $PresetPolicies = Get-CIPPTestData -TenantFilter $Tenant -Type 'ExoPresetSecurityPolicy' -ErrorAction Stop
         if (-not $PresetPolicies) {
-            Add-CippTestResult -Status 'Skipped' -ResultMarkdown 'ExoPresetSecurityPolicy cache not found. Please refresh the cache for this tenant.' -Risk 'High' -Name 'Impersonation protection checks SHOULD be used' -UserImpact 'Low' -ImplementationEffort 'Medium' -Category 'Email Protection' -TestId 'CISAMSEXO111' -TenantFilter $Tenant
-            return
+            $PresetCount = Get-CIPPDbItem -TenantFilter $Tenant -Type 'ExoPresetSecurityPolicy' -CountsOnly -ErrorAction Stop
+            if ($PresetCount.DataCount -ne 0) {
+                $Result = if ($PresetCount) {
+                    'ExoPresetSecurityPolicy cache is incomplete. Please refresh the cache for this tenant.'
+                } else {
+                    'ExoPresetSecurityPolicy cache not found. Please refresh the cache for this tenant.'
+                }
+                Add-CippTestResult -Status 'Skipped' -ResultMarkdown $Result -Risk 'High' -Name 'Impersonation protection checks SHOULD be used' -UserImpact 'Low' -ImplementationEffort 'Medium' -Category 'Email Protection' -TestId 'CISAMSEXO111' -TenantFilter $Tenant
+                return
+            }
+
+            $null = Get-CIPPTenantCapabilities -TenantFilter $Tenant -ErrorAction Stop
+            if (-not (Test-CIPPStandardLicense -StandardName 'CISAMSEXO111' -TenantFilter $Tenant -Preset DefenderForOffice365 -SkipLog)) {
+                Add-CippTestResult -Status 'Unlicensed' -ResultMarkdown 'This tenant is not licensed for Microsoft Defender for Office 365 (ATP). Required capabilities: ATP_ENTERPRISE, ATP_ENTERPRISE_GOV, THREAT_INTELLIGENCE, THREAT_INTELLIGENCE_GOV.' -Risk 'High' -Name 'Impersonation protection checks SHOULD be used' -UserImpact 'Low' -ImplementationEffort 'Medium' -Category 'Email Protection' -TestId 'CISAMSEXO111' -TenantFilter $Tenant
+                return
+            }
         }
 
-        $StandardEOP = $PresetPolicies | Where-Object { $_.Identity -eq 'Standard Preset Security Policy' -and $_.State -eq 'Enabled' }
-        $StrictEOP = $PresetPolicies | Where-Object { $_.Identity -eq 'Strict Preset Security Policy' -and $_.State -eq 'Enabled' }
+        $StandardEOP = $PresetPolicies.Where({ $_.Identity -eq 'Standard Preset Security Policy' -and $_.State -eq 'Enabled' })
+        $StrictEOP = $PresetPolicies.Where({ $_.Identity -eq 'Strict Preset Security Policy' -and $_.State -eq 'Enabled' })
 
-        $StandardATP = $PresetPolicies | Where-Object { $_.Identity -like '*Preset Security Policy*' -and $_.ImpersonationProtectionState -eq 'Enabled' }
+        $StandardATP = $PresetPolicies.Where({ $_.Identity -like '*Preset Security Policy*' -and $_.ImpersonationProtectionState -eq 'Enabled' })
 
         $EnabledPolicies = [System.Collections.Generic.List[string]]::new()
         if ($StandardEOP) { $EnabledPolicies.Add('Standard EOP') }

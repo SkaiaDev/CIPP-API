@@ -116,8 +116,8 @@ function Invoke-ListRooms {
 
                         # Calendar Configuration Properties
                         WorkDays                       = if ([string]::IsNullOrWhiteSpace($CalendarConfigurationProperties.WorkDays)) { $null } else { $CalendarConfigurationProperties.WorkDays }
-                        WorkHoursStartTime             = if ([string]::IsNullOrWhiteSpace($CalendarConfigurationProperties.WorkHoursStartTime)) { $null } else { $CalendarConfigurationProperties.WorkHoursStartTime }
-                        WorkHoursEndTime               = if ([string]::IsNullOrWhiteSpace($CalendarConfigurationProperties.WorkHoursEndTime)) { $null } else { $CalendarConfigurationProperties.WorkHoursEndTime }
+                        WorkHoursStartTime             = if ($CalendarConfigurationProperties.WorkingHoursStartTime) { [System.Xml.XmlConvert]::ToTimeSpan($CalendarConfigurationProperties.WorkingHoursStartTime).ToString('hh\:mm') } else { $null }
+                        WorkHoursEndTime               = if ($CalendarConfigurationProperties.WorkingHoursEndTime) { [System.Xml.XmlConvert]::ToTimeSpan($CalendarConfigurationProperties.WorkingHoursEndTime).ToString('hh\:mm') } else { $null }
                         WorkingHoursTimeZone           = $CalendarConfigurationProperties.WorkingHoursTimeZone
                     }
                 )
@@ -190,7 +190,7 @@ function Invoke-ListRooms {
         $StatusCode = [HttpStatusCode]::OK
     } catch {
         $ErrorMessage = Get-NormalizedError -Message $_.Exception.Message
-        $StatusCode = [HttpStatusCode]::Forbidden
+        $StatusCode = [HttpStatusCode]::InternalServerError
         $GraphRequest = $ErrorMessage
     }
 

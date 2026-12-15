@@ -3,9 +3,9 @@ function Get-GradientToken {
         $Configuration
     )
     if ($Configuration.vendorKey) {
-        $keyvaultname = Get-CippKeyVaultName
-        $partnerApiKey = (Get-CippKeyVaultSecret -VaultName $keyvaultname -Name 'Gradient' -AsPlainText)
-        $authorizationToken = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$($configuration.vendorKey):$($partnerApiKey)"))
+        $partnerApiKey = Get-ExtensionAPIKey -Extension 'Gradient'
+        $VendorKey = if ($Configuration.vendorKey -eq 'SentToKeyVault') { Get-ExtensionAPIKey -Extension 'GradientVendorKey' } else { $Configuration.vendorKey }
+        $authorizationToken = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$($VendorKey):$($partnerApiKey)"))
 
         $headers = [hashtable]@{
             'Accept'         = 'application/json'

@@ -14,7 +14,8 @@ function Invoke-EditTenantOffboardingDefaults {
 
     # Interact with query parameters or the body of the request.
     $customerId = $Request.Body.customerId
-    $defaultDomainName = $Request.Body.defaultDomainName
+    # Older rows are keyed by domain; take it from the tenant, never the body, so a clear cannot reach another tenant's row
+    $defaultDomainName = @(Get-Tenants -TenantFilter $customerId -IncludeErrors)[0].defaultDomainName
     $offboardingDefaults = $Request.Body.offboardingDefaults
 
     if (!$customerId) {
@@ -41,8 +42,15 @@ function Invoke-EditTenantOffboardingDefaults {
     $PropertiesTable = Get-CippTable -TableName 'TenantProperties'
 
     try {
+        # Keep only the licence id and name; the picker also sends the licence's assigned users.
+        if ($offboardingDefaults.AddLicenses) {
+            $offboardingDefaults.AddLicenses = @(foreach ($License in $offboardingDefaults.AddLicenses) {
+                    [pscustomobject]@{ label = $License.label; value = $License.value }
+                })
+        }
+
         # Convert the offboarding defaults to JSON string and ensure it's treated as a string
-        $jsonValue = [string]($offboardingDefaults | ConvertTo-Json -Compress)
+        $jsonValue = [string]([CIPP.CippJson]::ToJson($offboardingDefaults, 10) ?? (ConvertTo-Json -InputObject $offboardingDefaults -Compress -Depth 10))
 
         if ($jsonValue -and $jsonValue -ne '{}' -and $jsonValue -ne 'null' -and $jsonValue -ne '') {
             # Save offboarding defaults

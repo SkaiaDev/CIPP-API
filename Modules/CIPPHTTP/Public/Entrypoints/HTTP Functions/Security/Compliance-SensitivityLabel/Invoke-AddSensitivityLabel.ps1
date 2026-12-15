@@ -14,12 +14,22 @@ Function Invoke-AddSensitivityLabel {
     $Template = $Request.Body.PowerShellCommand | ConvertFrom-Json
     $Tenants = ($Request.Body.selectedTenants).value
 
+    # Tenant scope: a scoped role must not reach tenants outside its allowed set through selectedTenants.
+    $AllowedTenants = Test-CippAccess -Request $Request -TenantList
+    if ('AllTenants' -notin $AllowedTenants) {
+        $AllowedTenantList = (Get-Tenants -IncludeErrors) | Where-Object { $_.customerId -in $AllowedTenants }
+        $Tenants = $Tenants | Where-Object { $_ -in $AllowedTenantList.defaultDomainName }
+    }
+
+    $Failed = 0
     $Result = foreach ($TenantFilter in $Tenants) {
-        Set-CIPPSensitivityLabel -TenantFilter $TenantFilter -Template $Template -APIName $APIName -Headers $Headers
+        $DeployResult = Set-CIPPSensitivityLabel -TenantFilter $TenantFilter -Template $Template -APIName $APIName -Headers $Headers
+        $State = if ("$DeployResult" -match '^Could not deploy') { $Failed++; 'error' } else { 'success' }
+        [pscustomobject]@{ resultText = "$DeployResult"; state = $State }
     }
 
     return ([HttpResponseContext]@{
-            StatusCode = [HttpStatusCode]::OK
+            StatusCode = Get-CippBulkStatusCode -Total @($Result).Count -Failed $Failed
             Body       = @{Results = @($Result) }
         })
 }

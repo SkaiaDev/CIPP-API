@@ -7,8 +7,7 @@ function Invoke-AddOfficeApp {
     #>
     [CmdletBinding()]
     param($Request, $TriggerMetadata)
-    $AllowedTenants = Test-CIPPAccess -Request $Request -TenantList
-    $Tenants = ($Request.Body.selectedTenants | Where-Object { $AllowedTenants -contains $_.customerId -or $AllowedTenants -contains 'AllTenants' }).defaultDomainName
+    $Tenants = (Resolve-CippBulkSelectedTenant -Request $Request -SelectedTenants $Request.Body.selectedTenants).defaultDomainName
     # Input bindings are passed in via param block.
     $Headers = $Request.Headers
     $APIName = $Request.Params.CIPPEndpoint
@@ -20,17 +19,21 @@ function Invoke-AddOfficeApp {
     $GroupIds = @($Request.Body.GroupIds | Where-Object { $_ })
     $ExcludeGroupIds = @($Request.Body.ExcludeGroupIds | Where-Object { $_ })
 
+    $Failed = 0
     $Results = foreach ($Tenant in $Tenants) {
         try {
             # Office is a singleton per tenant, so match on the type rather than on a display name
             # that may have been changed after deployment.
             $ExistingO365 = New-GraphGetRequest -Uri 'https://graph.microsoft.com/beta/deviceAppManagement/mobileApps' -tenantid $Tenant | Where-Object { $_.'@odata.type' -eq '#microsoft.graph.officeSuiteApp' }
             if (!$ExistingO365) {
-                $ObjBody = Get-CIPPOfficeAppBody -Config $Request.Body
+                $ObjBody = Get-CIPPOfficeAppBody -Config $Request.Body -WarningVariable OfficeWarnings
+                foreach ($Warning in $OfficeWarnings) {
+                    Write-LogMessage -headers $Headers -API $APIName -tenant $Tenant -message "$Warning" -Sev 'Warning'
+                }
                 if (-not $ObjBody) {
                     throw 'No Office configuration could be built from the supplied settings.'
                 }
-                Write-Host ($ObjBody | ConvertTo-Json -Compress)
+                Write-Information ($ObjBody | ConvertTo-Json -Compress)
                 $OfficeAppID = New-graphPostRequest -Uri 'https://graph.microsoft.com/beta/deviceAppManagement/mobileApps' -tenantid $tenant -Body (ConvertTo-Json -InputObject $ObjBody -Depth 10) -type POST
             } else {
                 "Office deployment already exists for $($Tenant)"
@@ -54,6 +57,7 @@ function Invoke-AddOfficeApp {
             }
             "Successfully added Office App for $($Tenant)"
         } catch {
+            $Failed++
             $ErrorMessage = Get-CippException -Exception $_
             "Failed to add Office App for $($Tenant): $($ErrorMessage.NormalizedError)"
             Write-LogMessage -headers $Headers -API $APIName -tenant $($Tenant) -message "Failed to add Office App. Error: $($ErrorMessage.NormalizedError)" -Sev 'Error' -Logdata $ErrorMessage
@@ -63,7 +67,7 @@ function Invoke-AddOfficeApp {
     }
 
     return ([HttpResponseContext]@{
-            StatusCode = [HttpStatusCode]::OK
+            StatusCode = Get-CippBulkStatusCode -Total @($Tenants).Count -Failed $Failed
             Body       = @{'Results' = $Results }
         })
 }

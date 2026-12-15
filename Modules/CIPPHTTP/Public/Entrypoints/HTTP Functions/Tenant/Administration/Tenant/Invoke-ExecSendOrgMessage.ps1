@@ -99,7 +99,7 @@ Function Invoke-ExecSendOrgMessage {
             }
         }
         $tmpbody = ConvertTo-Json -Depth 15 -Compress -InputObject $object
-        Write-Host $tmpbody
+        Write-Information $tmpbody
 
         $GraphRequest = New-GraphPOSTRequest -noauthcheck $true -type 'POST' -uri 'https://graph.microsoft.com/beta/deviceManagement/organizationalMessageDetails' -tenantid $tenantfilter -body $tmpbody
         $Result = "Successfully sent organizational message of type '$MessageType'"
@@ -109,7 +109,7 @@ Function Invoke-ExecSendOrgMessage {
         $ErrorMessage = Get-CippException -Exception $_
         $Result = "Failed to send organizational message of type '$MessageType': $($ErrorMessage.NormalizedError)"
         Write-LogMessage -headers $Headers -API $APIName -tenant $TenantFilter -message $Result -Sev 'Error' -LogData $ErrorMessage
-        $StatusCode = [HttpStatusCode]::Forbidden
+        $StatusCode = [HttpStatusCode]::InternalServerError
         $GraphRequest = $ErrorMessage.NormalizedError
     }
     return [HttpResponseContext]@{

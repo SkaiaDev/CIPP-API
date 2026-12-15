@@ -15,11 +15,14 @@ BeforeAll {
     }
 
     function Test-CIPPAccess { param($Request, [switch]$TenantList) }
+    function Assert-CippTenantAccess { param($Request, $TenantFilter) }
+    function ConvertTo-CIPPODataFilterValue { param($Value, $Type) $Value }
     function Get-CippTable { param($tablename) }
     function Get-CIPPTable { param($tablename) }
     function Get-CIPPAzDataTableEntity { param($Context, $Filter, $Property, [switch]$Force) }
     function Add-CIPPAzDataTableEntity { param($Context, $Entity, [switch]$Force) }
     function Add-AzDataTableEntity { param($Context, $Entity, [switch]$Force) }
+    function Get-CIPPHostname { param($Headers, [switch]$Save, [switch]$PreferCustomDomain) }
     function Write-LogMessage { param($headers, $API, $tenant, $message, $Sev, $LogData) }
 
     . $FunctionPath

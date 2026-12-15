@@ -26,6 +26,9 @@ function Add-CIPPAsyncDeploymentStep {
 
     .PARAMETER Kind
     What kind of step this is, e.g. 'notify'. The UI offers a step re-run only for plain task steps.
+
+    .FUNCTIONALITY
+    Internal
     #>
     [CmdletBinding()]
     param(
@@ -60,6 +63,7 @@ function Add-CIPPAsyncDeploymentStep {
         )
         $Row.Steps = [string](ConvertTo-Json -InputObject @($Steps) -Compress -Depth 5)
         Update-CIPPAzDataTableEntity @Table -Entity $Row -Force
+        Send-CIPPAsyncDeploymentUpdate -JobId $JobId -Row $Row
     } catch {
         Write-Verbose "Failed to append async deployment step: $($_.Exception.Message)"
     }

@@ -15,7 +15,8 @@ function Invoke-ExecAddTrustedIP {
     $APIName = $Request.Params.CIPPEndpoint
     $Headers = $Request.Headers
 
-    $tenantfilter = $Request.Query.tenantfilter
+    # The body's tenantFilter (the list row's own scope) wins over the query string
+    $tenantfilter = $Request.Body.tenantFilter ?? $Request.Query.tenantfilter
     if (-not $tenantfilter) {
         return ([HttpResponseContext]@{
             StatusCode = [HttpStatusCode]::BadRequest
@@ -23,13 +24,20 @@ function Invoke-ExecAddTrustedIP {
         })
     }
 
-    $tenantDomain = if ($tenantfilter -eq 'AllTenants') { 'AllTenants' }
-    else { (Get-Tenants -TenantFilter $tenantfilter).defaultDomainName }
+    $Tenant = if ($tenantfilter -ne 'AllTenants') { @(Get-Tenants -TenantFilter $tenantfilter)[0] }
+    $tenantDomain = if ($tenantfilter -eq 'AllTenants') { 'AllTenants' } else { [string]$Tenant.defaultDomainName }
     if (-not $tenantDomain) {
         return ([HttpResponseContext]@{
             StatusCode = [HttpStatusCode]::BadRequest
             Body       = @{ results = "Invalid tenantfilter '$tenantfilter'" }
         })
+    }
+    $PartitionKey = 'AllTenants'
+    $LegacyKeys = @()
+    if ($tenantfilter -ne 'AllTenants') {
+        $Keys = Get-CIPPTenantPartitionKey -TenantFilter $tenantfilter -Lookup (Get-CIPPTenantLookup -Tenants @($Tenant))
+        $PartitionKey = $Keys.Primary
+        $LegacyKeys = @($Keys.All | Select-Object -Skip 1)
     }
 
     # Trusted, Blocked, or NotTrusted to make the entry neutral again
@@ -62,16 +70,32 @@ function Invoke-ExecAddTrustedIP {
     try {
         $Table = Get-CippTable -tablename 'trustedIps'
         foreach ($Range in $Ranges) {
+            $RowKey = $Range -replace '/', '_'
+            $SafeRowKey = $RowKey -replace "'", "''"
+            $LegacyRows = @(foreach ($LegacyKey in $LegacyKeys) {
+                    foreach ($Row in @(Get-CIPPAzDataTableEntity @Table -Filter "PartitionKey eq '$($LegacyKey -replace "'", "''")' and RowKey eq '$SafeRowKey'")) {
+                        if ($Row) { $Row }
+                    }
+                })
             # '/' is not allowed in a table key: the key carries '_' and the range itself is stored alongside
+            if ($State -eq 'NotTrusted') {
+                $CurrentRows = @(foreach ($Row in @(Get-CIPPAzDataTableEntity @Table -Filter "PartitionKey eq '$($PartitionKey -replace "'", "''")' and RowKey eq '$SafeRowKey'")) {
+                        if ($Row) { $Row }
+                    })
+                foreach ($Row in @($CurrentRows + $LegacyRows)) { Remove-AzDataTableEntity @Table -Entity $Row -Force }
+                continue
+            }
             Add-CIPPAzDataTableEntity @Table -Entity @{
-                PartitionKey = $tenantDomain
-                RowKey       = $Range -replace '/', '_'
+                PartitionKey = $PartitionKey
+                RowKey       = $RowKey
                 Range        = $Range
                 state        = $State
                 Note         = $Note
             } -Force
+            foreach ($Row in $LegacyRows) { Remove-AzDataTableEntity @Table -Entity $Row -Force }
         }
-        $Result = "Set $($Ranges -join ', ') to $State for $($tenantDomain)"
+        $Result = if ($State -eq 'NotTrusted') { "Removed $($Ranges -join ', ') from the list for $($tenantDomain)" }
+        else { "Marked $($Ranges -join ', ') as $(@{ Trusted = 'Safe'; Blocked = 'Compromised' }[$State]) for $($tenantDomain)" }
         Write-LogMessage -headers $Headers -API $APIName -tenant $tenantDomain -message $Result -Sev 'Info'
         return ([HttpResponseContext]@{
                 StatusCode = [HttpStatusCode]::OK

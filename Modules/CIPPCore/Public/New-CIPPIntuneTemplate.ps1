@@ -61,7 +61,9 @@ function New-CIPPIntuneTemplate {
                 'targetedManagedAppConfiguration' { 'targetedManagedAppConfigurations' }
                 default { 'managedAppPolicies' }
             }
-            $Template = New-GraphGetRequest -uri "https://graph.microsoft.com/beta/deviceAppManagement/$($AppProtectionUrl)('$($ID)')" -tenantid $TenantFilter
+            # Target apps are a navigation property, absent unless expanded.
+            $Expand = if ($AppProtectionUrl -in 'androidManagedAppProtections', 'iosManagedAppProtections', 'windowsManagedAppProtections', 'targetedManagedAppConfigurations') { '?$expand=apps' }
+            $Template = New-GraphGetRequest -uri "https://graph.microsoft.com/beta/deviceAppManagement/$($AppProtectionUrl)('$($ID)')$Expand" -tenantid $TenantFilter
             if ($ODataType -and !$Template.'@odata.type') {
                 # Graph omits @odata.type when an entity is fetched via its concrete type URL, but Set-CIPPIntunePolicy derives the deploy URL from it
                 if ($ODataType -notmatch '^#') { $ODataType = "#$ODataType" }
@@ -128,8 +130,9 @@ function New-CIPPIntuneTemplate {
                 Write-Information "Checking for encrypted OMA settings in policy: $($Template.displayName)"
                 $Template = Get-CIPPOmaSettingDecryptedValue -DeviceConfiguration $Template -DeviceConfigurationId $ID -TenantFilter $TenantFilter
                 # The decrypt helper is best-effort and leaves Intune's placeholder behind on failure. No
-                # tenant accepts that on create, so refuse to store a template that can never deploy.
-                $EncryptedOma = @($Template.omaSettings | Where-Object { $_.secretReferenceValueId -or $_.isEncrypted -eq $true -or $_.value -eq 'PGEvPg==' })
+                # tenant accepts that on create, so refuse to store a template that can never deploy. The value is
+                # compared as a string: a boolean setting carries $true, and $true -eq 'PGEvPg==' is $true in PowerShell.
+                $EncryptedOma = @($Template.omaSettings | Where-Object { $_.secretReferenceValueId -or $_.isEncrypted -eq $true -or "$($_.value)" -eq 'PGEvPg==' })
                 if ($EncryptedOma.Count -gt 0) {
                     throw "Could not decrypt OMA-URI setting(s) '$($EncryptedOma.displayName -join "', '")', template not saved. Check the logbook, and that CIPP has DeviceManagementConfiguration.Read.All on the tenant."
                 }

@@ -11,6 +11,7 @@ BeforeAll {
     $FunctionPath = Get-ChildItem -Path (Join-Path $RepoRoot 'Modules') -Recurse -Filter 'Invoke-ExecBrandingSettings.ps1' -File -ErrorAction SilentlyContinue |
         Select-Object -First 1 -ExpandProperty FullName
     if (-not $FunctionPath) { throw 'Could not locate Invoke-ExecBrandingSettings.ps1 under Modules/' }
+    . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/Tools/Reporting/Get-CippReportDateFormat.ps1')
 
     class HttpResponseContext {
         [int]$StatusCode
@@ -326,6 +327,28 @@ Describe 'Invoke-ExecBrandingSettings' {
             $Saved = Get-Saved -PartitionKey 'BrandingPresets'
             $Saved.name | Should -Be 'Client Facing'
             $Saved.colour | Should -Be '#342858'
+        }
+
+        It 'stores the per-role report colours' {
+            Invoke-ExecBrandingSettings -Request (New-Request @{
+                    Action      = 'SavePreset'
+                    name        = 'Client Facing'
+                    roleColours = @{ headingColour = '#AA0000'; footerColour = '' }
+                }) | Out-Null
+
+            $Roles = (Get-Saved -PartitionKey 'BrandingPresets').roleColours | ConvertFrom-Json
+            $Roles.headingColour | Should -Be '#AA0000'
+            $Roles.footerColour | Should -Be ''
+        }
+
+        It 'rejects a role colour that is not hex' {
+            $Response = Invoke-ExecBrandingSettings -Request (New-Request @{
+                    Action      = 'SavePreset'
+                    name        = 'Client Facing'
+                    roleColours = @{ headingColour = 'red' }
+                })
+            $Response.StatusCode | Should -Be ([System.Net.HttpStatusCode]::BadRequest)
+            $Response.Body.Results | Should -BeLike '*headingColour*'
         }
 
         It 'updates in place when given an existing id' {

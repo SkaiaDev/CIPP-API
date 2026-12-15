@@ -34,8 +34,7 @@ function Invoke-AddMSPApp {
     $AppTemplatePath = Join-Path $env:CIPPRootPath "AddMSPApp\$RmmName.app.json"
     $AppTemplateJson = Get-Content -LiteralPath $AppTemplatePath -Raw
 
-    $AllowedTenants = Test-CIPPAccess -Request $Request -TenantList
-    $Tenants = $Request.Body.selectedTenants | Where-Object { $AllowedTenants -contains $_.customerId -or $AllowedTenants -contains 'AllTenants' }
+    $Tenants = Resolve-CippBulkSelectedTenant -Request $Request -SelectedTenants $Request.Body.selectedTenants
     $SuccessCount = 0
     $ErrorCount = 0
     $Results = foreach ($Tenant in $Tenants) {
@@ -54,13 +53,20 @@ function Invoke-AddMSPApp {
 
 
         try {
+            # All Tenants has no values of its own: the upload builds the body for each tenant from params.
+            $AllTenants = $Tenant.customerId -eq 'AllTenants'
+            if ($AllTenants) { $intuneBody = $null }
             $CompleteObject = [PSCustomObject]@{
                 tenant          = $Tenant.defaultDomainName
                 ApplicationName = $RMMApp.DisplayName
+                cmdLine         = $CommandResult.InstallCommandLine
+                params          = $AllTenants ? $RMMApp.params : $null
+                PackageName     = $RMMApp.PackageName
                 assignTo        = $AssignTo
                 excludeGroup    = $ExcludeGroup
                 GroupIds        = $GroupIds
                 ExcludeGroupIds = $ExcludeGroupIds
+                AlsoAvailable   = $Request.Body.AlsoAvailable
                 IntuneBody      = $intuneBody
                 type            = 'MSPApp'
                 MSPAppName      = $RMMApp.RMMName.value
@@ -75,10 +81,10 @@ function Invoke-AddMSPApp {
             }
             $SuccessCount++
             "Successfully added MSP App for $($Tenant.defaultDomainName) to queue. "
-            Write-LogMessage -headers $Headers -API $APIName -tenant $Tenant.defaultDomainName -message "MSP Application $($intuneBody.DisplayName) added to queue" -Sev 'Info'
+            Write-LogMessage -headers $Headers -API $APIName -tenant $Tenant.defaultDomainName -message "MSP Application $($RMMApp.DisplayName) added to queue" -Sev 'Info'
         } catch {
             $ErrorCount++
-            Write-LogMessage -headers $Headers -API $APIName -tenant $Tenant.defaultDomainName -message "Failed to add MSP Application $($intuneBody.DisplayName) to queue" -Sev 'Error'
+            Write-LogMessage -headers $Headers -API $APIName -tenant $Tenant.defaultDomainName -message "Failed to add MSP Application $($RMMApp.DisplayName) to queue" -Sev 'Error'
             "Failed to add MSP app for $($Tenant.defaultDomainName) to queue"
         }
     }

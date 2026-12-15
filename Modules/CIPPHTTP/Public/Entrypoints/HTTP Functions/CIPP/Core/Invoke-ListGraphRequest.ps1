@@ -2,7 +2,7 @@
 function Invoke-ListGraphRequest {
     <#
     .FUNCTIONALITY
-        Entrypoint
+        Entrypoint,TenantGroup
     .ROLE
         CIPP.Core.Read
     .DESCRIPTION
@@ -13,8 +13,7 @@ function Invoke-ListGraphRequest {
 
     $APIName = $Request.Params.CIPPEndpoint
     $Headers = $Request.Headers
-    $Message = 'Accessed this API | Endpoint: {0}' -f $Request.Query.Endpoint
-    Write-LogMessage -headers $Headers -API $APIName -message $Message -Sev 'Debug'
+    Write-LogMessage -headers $Headers -API $APIName -message 'Accessed this API' -Sev 'Debug'
 
     $CippLink = ([System.Uri]$TriggerMetadata.Headers.Referer).PathAndQuery
     # Craft breaks egress accounting out per Graph resource on this header.
@@ -77,6 +76,12 @@ function Invoke-ListGraphRequest {
 
     if ($Request.Query.TenantFilter) {
         $GraphRequestParams.TenantFilter = $Request.Query.TenantFilter
+    } elseif (@(Test-CIPPAccess -Request $Request -TenantList) -notcontains 'AllTenants') {
+        # No tenant means the partner tenant, and this proxy returns partner-level results unfiltered.
+        return ([HttpResponseContext]@{
+                StatusCode = [HttpStatusCode]::Forbidden
+                Body       = @{ Results = 'Select a tenant: your role is limited to specific tenants, so this request cannot run against the partner tenant.' }
+            })
     }
 
     if ($Request.Query.QueueId) {
@@ -165,19 +170,40 @@ function Invoke-ListGraphRequest {
         $GraphRequestParams.AsApp = [System.Convert]::ToBoolean($Request.Query.AsApp)
     }
 
+    # AllTenants only: queue just the tenants missing from a partial cache, serving the cached rows meanwhile.
+    if ($Request.Query.FillMissing) {
+        $GraphRequestParams.FillMissing = [System.Convert]::ToBoolean($Request.Query.FillMissing)
+    }
+
+    # AllTenants only: query every tenant again although a cache exists, serving the cached rows until each is replaced.
+    if ($Request.Query.RefreshCache) {
+        $GraphRequestParams.RefreshCache = [System.Convert]::ToBoolean($Request.Query.RefreshCache)
+    }
+
+    $CacheStatus = @{}
+    if ($Request.Query.TenantFilter -eq 'AllTenants') {
+        $GraphRequestParams.CacheStatus = $CacheStatus
+    }
+
     $Metadata = $GraphRequestParams
 
     # Use raw JSON passthrough for AllTenants cached results when no post-processing is needed.
     $UseRawJson = $Request.Query.TenantFilter -eq 'AllTenants' -and
                   -not $Request.Query.ListProperties -and
-                  -not $Request.Query.Sort -and
-                  -not $Request.Query.QueueId
+                  -not $Request.Query.Sort
 
     try {
         if ($UseRawJson) {
             $GraphRequestParams.RawJsonArray = $true
         }
         $Results = Get-GraphRequestList @GraphRequestParams
+        # How many tenants the cached rows cover, and the run filling in the rest
+        $Metadata.Remove('CacheStatus')
+        if ($CacheStatus.ExpectedTenants) {
+            $Metadata.CachedTenants = $CacheStatus.CachedTenants
+            $Metadata.ExpectedTenants = $CacheStatus.ExpectedTenants
+            if ($CacheStatus.QueueId) { $Metadata.QueueId = $CacheStatus.QueueId }
+        }
 
         if ($script:LastGraphResponseHeaders) {
             $Metadata.GraphHeaders = $script:LastGraphResponseHeaders
@@ -222,16 +248,27 @@ function Invoke-ListGraphRequest {
                 })
         }
 
-        if ($Results | Where-Object { $_.PSObject.Properties.Name -contains 'nextLink' }) {
-            $NextLink = $Results.nextLink | Where-Object { $_ } | Select-Object -Last 1
+        # The paging marker is a row with a nextLink property: last on a single-tenant page, one per tenant in cached
+        # AllTenants rows. An indexed property lookup, unlike enumerating every row's properties, costs next to nothing.
+        $HasMarker = $false
+        foreach ($Row in $Results) {
+            if ($null -ne $Row -and $null -ne $Row.PSObject.Properties['nextLink']) { $HasMarker = $true; break }
+        }
+        if ($HasMarker) {
+            $NextLink = $null
+            $Results = foreach ($Row in $Results) {
+                if ($null -ne $Row -and $null -ne $Row.PSObject.Properties['nextLink']) {
+                    if ($Row.nextLink) { $NextLink = $Row.nextLink }
+                    continue
+                }
+                $Row
+            }
             if ($NextLink -and $Request.Query.TenantFilter -ne 'AllTenants') {
-                Write-Host "NextLink: $NextLink"
+                Write-Information "NextLink: $NextLink"
                 $Metadata['nextLink'] = $NextLink
             } else {
                 $Metadata.Remove('nextLink')
             }
-            # Remove nextLink trailing object only if it's the last item
-            $Results = $Results | Where-Object { $_.PSObject.Properties.Name -notcontains 'nextLink' }
         } else {
             $Metadata.Remove('nextLink')
         }

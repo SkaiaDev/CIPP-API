@@ -14,12 +14,13 @@ function Invoke-ExecGraphExplorerPreset {
     $Username = ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($Headers.'x-ms-client-principal')) | ConvertFrom-Json).userDetails
 
     $Action = $Request.Body.action ?? ''
+    if ($Action -isnot [string]) { $Action = '' }
 
     Write-Information ($Request.Body | ConvertTo-Json -Depth 10)
 
     switch ($Action) {
         'Copy' {
-            $Id = $Request.Body.preset.id ? $Request.Body.preset.id : (New-Guid).Guid
+            $Id = (New-Guid).Guid
         }
         'Save' {
             $Id = $Request.Body.preset.id
@@ -87,7 +88,7 @@ function Invoke-ExecGraphExplorerPreset {
             Add-CIPPAzDataTableEntity @Table -Entity $Preset -Force
             $Success = $true
         } else {
-            $Entity = Get-CIPPAzDataTableEntity @Table -Filter "RowKey eq '$Id'"
+            $Entity = Get-CIPPAzDataTableEntity @Table -Filter "RowKey eq '$(ConvertTo-CIPPODataFilterValue -Value $Id)'"
             if ($Entity.Owner -eq $Username ) {
                 if ($Action -eq 'Delete') {
                     Remove-CIPPAzDataTableEntity -Force @Table -Entity $Entity
@@ -96,7 +97,7 @@ function Invoke-ExecGraphExplorerPreset {
                 }
                 $Success = $true
             } else {
-                Write-Host "username in table: $($Entity.Owner). Username in request: $Username"
+                Write-Information "username in table: $($Entity.Owner). Username in request: $Username"
                 $Message = 'Error: You can only modify your own presets.'
                 $Success = $false
             }
@@ -106,7 +107,7 @@ function Invoke-ExecGraphExplorerPreset {
     } catch {
         $Success = $false
         $Message = $_.Exception.Message
-        $StatusCode = [HttpStatusCode]::BadRequest
+        $StatusCode = [HttpStatusCode]::InternalServerError
     }
 
     if ($Action -in @('Save', 'Delete', 'Copy')) {

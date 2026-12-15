@@ -15,8 +15,12 @@ function Invoke-ExecCloneTemplate {
 
     $GUID = $Request.Query.GUID ?? $Request.Body.GUID
     $Type = $Request.Query.Type ?? $Request.Body.Type
+    $StatusCode = [HttpStatusCode]::OK
 
-    if ($GUID -and $Type) {
+    if ($Type -and $Type -notin 'CATemplate', 'IntuneTemplate') {
+        $StatusCode = [HttpStatusCode]::BadRequest
+        $body = @{ Results = @{ state = 'error'; resultText = 'Only Conditional Access and Intune templates can be cloned' } }
+    } elseif ($GUID -and $Type) {
         $Table = Get-CIPPTable -tablename templates
         $SafeType = ConvertTo-CIPPODataFilterValue -Value $Type -Type String
         $SafeGUID = ConvertTo-CIPPODataFilterValue -Value $GUID -Type String
@@ -41,6 +45,12 @@ function Invoke-ExecCloneTemplate {
             if ($Template.SHA) {
                 $Template.SHA = $null
             }
+            if ($Template.SourcePath) {
+                $Template.SourcePath = $null
+            }
+            if ($Template.ManualImport) {
+                $Template.ManualImport = $null
+            }
             try {
                 Add-CIPPAzDataTableEntity @Table -Entity $Template
                 $Result = "Template cloned successfully (Type=$Type, NewGuid=$NewGuid)"
@@ -52,6 +62,7 @@ function Invoke-ExecCloneTemplate {
                     }
                 }
             } catch {
+                $StatusCode = [HttpStatusCode]::InternalServerError
                 $ErrorMessage = Get-CIPPException -Exception $_
                 $Result = "Failed to clone template (Type=$Type, GUID=$GUID): $($ErrorMessage.NormalizedError)"
                 Write-LogMessage -headers $Headers -API $APIName -tenant 'Global' -message $Result -Sev 'Error' -LogData $ErrorMessage
@@ -64,6 +75,7 @@ function Invoke-ExecCloneTemplate {
                 }
             }
         } else {
+            $StatusCode = [HttpStatusCode]::NotFound
             $body = @{
                 Results = @{
                     state      = 'error'
@@ -72,6 +84,7 @@ function Invoke-ExecCloneTemplate {
             }
         }
     } else {
+        $StatusCode = [HttpStatusCode]::BadRequest
         $body = @{
             Results = @{
                 state      = 'error'
@@ -80,7 +93,7 @@ function Invoke-ExecCloneTemplate {
         }
     }
     return ([HttpResponseContext]@{
-            StatusCode = [HttpStatusCode]::OK
+            StatusCode = $StatusCode
             Body       = $body
         })
 }

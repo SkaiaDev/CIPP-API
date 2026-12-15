@@ -12,19 +12,21 @@ function Invoke-ExecCustomData {
     $Headers = $Request.Headers
 
     $Action = $Request.Query.Action ?? $Request.Body.Action
+    $StatusCode = $null
     $CustomDataTable = Get-CippTable -TableName 'CustomData'
     $CustomDataMappingsTable = Get-CippTable -TableName 'CustomDataMappings'
 
     Write-Information "Executing action '$Action'"
 
-    # AnyTenant: mapping writes re-register per-tenant sync tasks estate-wide, so they
-    # require an unrestricted tenant scope
-    if ($Action -in @('AddEditMapping', 'DeleteMapping')) {
+    # AnyTenant: mapping writes re-register per-tenant sync tasks estate-wide, and schema and
+    # directory extension writes change the partner tenant, so anything but a read requires
+    # an unrestricted tenant scope
+    if ($Action -notin @('ListSchemaExtensions', 'ListDirectoryExtensions', 'ListAvailableAttributes', 'ListMappings', 'GetMapping')) {
         $AllowedTenants = Test-CIPPAccess -Request $Request -TenantList
         if ($AllowedTenants -notcontains 'AllTenants') {
             return ([HttpResponseContext]@{
                     StatusCode = [HttpStatusCode]::Forbidden
-                    Body       = @{ Results = @(@{ state = 'error'; resultText = 'Editing custom data mappings requires unrestricted tenant access' }) }
+                    Body       = @{ Results = @(@{ state = 'error'; resultText = 'Editing custom data requires unrestricted tenant access' }) }
                 })
         }
     }
@@ -40,6 +42,7 @@ function Invoke-ExecCustomData {
                     Results = @($SchemaExtensions)
                 }
             } catch {
+                $StatusCode ??= [HttpStatusCode]::InternalServerError
                 $Body = @{
                     Results = @(
                         @{
@@ -54,6 +57,7 @@ function Invoke-ExecCustomData {
             try {
                 $SchemaExtension = $Request.Body.schemaExtension
                 if (!$SchemaExtension) {
+                    $StatusCode = [HttpStatusCode]::BadRequest
                     throw 'SchemaExtension data is missing in the request body.'
                 }
 
@@ -75,6 +79,7 @@ function Invoke-ExecCustomData {
                     }
                 }
             } catch {
+                $StatusCode ??= [HttpStatusCode]::InternalServerError
                 $Result = "Failed to add schema extension: $($_.Exception.Message)"
                 Write-LogMessage -headers $Headers -API $APIName -tenant 'Global' -message $Result -Sev 'Error'
                 $Body = @{
@@ -91,24 +96,33 @@ function Invoke-ExecCustomData {
             try {
                 $SchemaId = $Request.Body.id
                 if (!$SchemaId) {
+                    $StatusCode = [HttpStatusCode]::BadRequest
                     throw 'Schema ID is missing in the request body.'
+                }
+                if ($SchemaId -notmatch '^[\w-]+\z') {
+                    $StatusCode = [HttpStatusCode]::BadRequest
+                    throw 'Schema ID can only contain letters, numbers, underscores and hyphens.'
                 }
 
                 # Retrieve the schema extension entity
-                $SchemaEntity = Get-CIPPAzDataTableEntity @CustomDataTable -Filter "PartitionKey eq 'SchemaExtension'" | Where-Object { $SchemaId -match $_.RowKey }
+                $SchemaEntity = Get-CIPPAzDataTableEntity @CustomDataTable -Filter "PartitionKey eq 'SchemaExtension'" | Where-Object { ($_.JSON | ConvertFrom-Json).id -ceq $SchemaId }
                 if (!$SchemaEntity) {
+                    $StatusCode = [HttpStatusCode]::NotFound
                     throw "Schema extension with ID '$SchemaId' not found."
                 }
 
                 # Ensure the schema is in 'InDevelopment' state before deletion
                 $SchemaDefinition = $SchemaEntity.JSON | ConvertFrom-Json
                 if ($SchemaDefinition.status -ne 'InDevelopment') {
+                    $StatusCode = [HttpStatusCode]::BadRequest
                     throw "Schema extension '$SchemaId' cannot be deleted because it is not in 'InDevelopment' state."
                 }
 
                 try {
                     $null = New-GraphPOSTRequest -Type DELETE -Uri "https://graph.microsoft.com/v1.0/schemaExtensions/$SchemaId" -AsApp $true -NoAuthCheck $true -tenantid $env:TenantID -Verbose
                 } catch {
+                    $GraphErrorCode = try { ([string]$_.Exception.Data['RawErrorBody'] | ConvertFrom-Json -ErrorAction Stop).error.code } catch { $null }
+                    if ($GraphErrorCode -notin 'Request_ResourceNotFound', 'ResourceNotFound') { throw }
                     Write-Warning "Schema extension '$SchemaId' not found in Microsoft Graph."
                 }
 
@@ -125,6 +139,7 @@ function Invoke-ExecCustomData {
                     }
                 }
             } catch {
+                $StatusCode ??= [HttpStatusCode]::InternalServerError
                 $Result = "Failed to delete schema extension: $($_.Exception.Message)"
                 Write-LogMessage -headers $Headers -API $APIName -tenant 'Global' -message $Result -Sev 'Error'
                 $Body = @{
@@ -147,15 +162,18 @@ function Invoke-ExecCustomData {
                     type = $Type
                 }
                 if (!$SchemaId) {
+                    $StatusCode = [HttpStatusCode]::BadRequest
                     throw 'Schema ID is missing in the request body.'
                 }
                 if (!$Name -or !$Type) {
+                    $StatusCode = [HttpStatusCode]::BadRequest
                     throw 'Property data is missing or incomplete in the request body.'
                 }
 
                 # Retrieve the schema extension entity
                 $SchemaEntity = Get-CIPPAzDataTableEntity @CustomDataTable -Filter "PartitionKey eq 'SchemaExtension'" | Where-Object { $SchemaId -match $_.RowKey }
                 if (!$SchemaEntity) {
+                    $StatusCode = [HttpStatusCode]::NotFound
                     throw "Schema extension with ID '$SchemaId' not found."
                 }
 
@@ -163,11 +181,13 @@ function Invoke-ExecCustomData {
                 $SchemaDefinition = $SchemaEntity.JSON | ConvertFrom-Json
 
                 if ($SchemaDefinition.status -eq 'Deprecated') {
+                    $StatusCode = [HttpStatusCode]::BadRequest
                     throw "Properties cannot be added to schema extension '$SchemaId' because it is in the 'Deprecated' state."
                 }
 
                 # Check if the property already exists
                 if ($SchemaDefinition.properties | Where-Object { $_.name -eq $NewProperty.name }) {
+                    $StatusCode = [HttpStatusCode]::BadRequest
                     throw "Property with name '$($NewProperty.name)' already exists in schema extension '$SchemaId'."
                 }
 
@@ -193,6 +213,7 @@ function Invoke-ExecCustomData {
                     }
                 }
             } catch {
+                $StatusCode ??= [HttpStatusCode]::InternalServerError
                 $Result = "Failed to add property to schema extension: $($_.Exception.Message)"
                 Write-LogMessage -headers $Headers -API $APIName -tenant 'Global' -message $Result -Sev 'Error'
                 $Body = @{
@@ -210,15 +231,18 @@ function Invoke-ExecCustomData {
                 $SchemaId = $Request.Body.id
                 $NewStatus = $Request.Body.status
                 if (!$SchemaId) {
+                    $StatusCode = [HttpStatusCode]::BadRequest
                     throw 'Schema ID is missing in the request body.'
                 }
                 if (!$NewStatus) {
+                    $StatusCode = [HttpStatusCode]::BadRequest
                     throw 'New status is missing in the request body.'
                 }
 
                 # Retrieve the schema extension entity
                 $SchemaEntity = Get-CIPPAzDataTableEntity @CustomDataTable -Filter "PartitionKey eq 'SchemaExtension'" | Where-Object { $SchemaId -match $_.RowKey }
                 if (!$SchemaEntity) {
+                    $StatusCode = [HttpStatusCode]::NotFound
                     throw "Schema extension with ID '$SchemaId' not found."
                 }
 
@@ -227,6 +251,7 @@ function Invoke-ExecCustomData {
 
                 # Check if the status is already the same
                 if ($SchemaDefinition.status -eq $NewStatus) {
+                    $StatusCode = [HttpStatusCode]::BadRequest
                     throw "Schema extension '$SchemaId' is already in the '$NewStatus' state."
                 }
 
@@ -247,6 +272,7 @@ function Invoke-ExecCustomData {
                     }
                 }
             } catch {
+                $StatusCode ??= [HttpStatusCode]::InternalServerError
                 $Result = "Failed to change schema extension status: $($_.Exception.Message)"
                 Write-LogMessage -headers $Headers -API $APIName -tenant 'Global' -message $Result -Sev 'Error'
                 $Body = @{
@@ -281,6 +307,7 @@ function Invoke-ExecCustomData {
                     Results = @($DirectoryExtensions)
                 }
             } catch {
+                $StatusCode ??= [HttpStatusCode]::InternalServerError
                 $Body = @{
                     Results = @(
                         @{
@@ -299,6 +326,7 @@ function Invoke-ExecCustomData {
                 $IsMultiValued = $Request.Body.isMultiValued -eq $true
 
                 if (!$ExtensionName -or !$DataType -or !$TargetObjects) {
+                    $StatusCode = [HttpStatusCode]::BadRequest
                     throw 'Extension name, data type, and target objects are required.'
                 }
 
@@ -332,6 +360,7 @@ function Invoke-ExecCustomData {
                     }
                 }
             } catch {
+                $StatusCode ??= [HttpStatusCode]::InternalServerError
                 $Result = "Failed to add directory extension: $($_.Exception.Message)"
                 Write-LogMessage -headers $Headers -API $APIName -tenant 'Global' -message $Result -Sev 'Error'
                 $Body = @{
@@ -347,9 +376,14 @@ function Invoke-ExecCustomData {
         'DeleteDirectoryExtension' {
             try {
                 $ExtensionName = $Request.Body.name
-                $ExtensionId = $Request.Body.id
+                $ExtensionId = [guid]::Empty
                 if (!$ExtensionName) {
+                    $StatusCode = [HttpStatusCode]::BadRequest
                     throw 'Extension name is missing in the request body.'
+                }
+                if (-not [guid]::TryParse([string]$Request.Body.id, [ref]$ExtensionId)) {
+                    $StatusCode = [HttpStatusCode]::BadRequest
+                    throw 'Extension ID is missing or is not a valid object ID.'
                 }
                 $AppId = $env:ApplicationID # Replace with your application ID
                 $Uri = "https://graph.microsoft.com/beta/applications(appId='$AppId')/extensionProperties/$ExtensionId"
@@ -358,7 +392,7 @@ function Invoke-ExecCustomData {
                 $null = New-GraphPOSTRequest -Type DELETE -Uri $Uri -AsApp $true -NoAuthCheck $true -tenantid $env:TenantID
                 try {
                     $CustomDataTable = Get-CippTable -TableName 'CustomData'
-                    $ExtensionEntity = Get-CIPPAzDataTableEntity @CustomDataTable -Filter "PartitionKey eq 'DirectoryExtension' and RowKey eq '$ExtensionName'"
+                    $ExtensionEntity = Get-CIPPAzDataTableEntity @CustomDataTable -Filter "PartitionKey eq 'DirectoryExtension' and RowKey eq '$(ConvertTo-CIPPODataFilterValue -Value $ExtensionName)'"
                     # Remove the extension from the custom data table
                     if ($ExtensionEntity) {
                         Remove-CIPPAzDataTableEntity @CustomDataTable -Entity $ExtensionEntity
@@ -376,6 +410,7 @@ function Invoke-ExecCustomData {
                     }
                 }
             } catch {
+                $StatusCode ??= [HttpStatusCode]::InternalServerError
                 $Result = "Failed to delete directory extension: $($_.Exception.Message)"
                 Write-LogMessage -headers $Headers -API $APIName -tenant 'Global' -message $Result -Sev 'Error'
                 $Body = @{
@@ -429,6 +464,7 @@ function Invoke-ExecCustomData {
                     Results = @($Mappings)
                 }
             } catch {
+                $StatusCode ??= [HttpStatusCode]::InternalServerError
                 $Body = @{
                     Results = @(
                         @{
@@ -443,6 +479,7 @@ function Invoke-ExecCustomData {
             try {
                 $Mapping = $Request.Body.Mapping
                 if (!$Mapping) {
+                    $StatusCode = [HttpStatusCode]::BadRequest
                     throw 'Mapping data is missing in the request body.'
                 }
                 $MappingId = $Request.Body.id ?? [Guid]::NewGuid().ToString()
@@ -464,6 +501,7 @@ function Invoke-ExecCustomData {
                     }
                 }
             } catch {
+                $StatusCode ??= [HttpStatusCode]::InternalServerError
                 $Result = "Failed to add mapping: $($_.Exception.Message)"
                 Write-LogMessage -headers $Headers -API $APIName -tenant 'Global' -message $Result -Sev 'Error'
                 $Body = @{
@@ -480,12 +518,14 @@ function Invoke-ExecCustomData {
             try {
                 $MappingId = $Request.Body.id
                 if (!$MappingId) {
+                    $StatusCode = [HttpStatusCode]::BadRequest
                     throw 'Mapping ID is missing in the request body.'
                 }
 
                 # Retrieve the mapping entity
-                $MappingEntity = Get-CIPPAzDataTableEntity @CustomDataMappingsTable -Filter "PartitionKey eq 'Mapping' and RowKey eq '$MappingId'"
+                $MappingEntity = Get-CIPPAzDataTableEntity @CustomDataMappingsTable -Filter "PartitionKey eq 'Mapping' and RowKey eq '$(ConvertTo-CIPPODataFilterValue -Value $MappingId)'"
                 if (!$MappingEntity) {
+                    $StatusCode = [HttpStatusCode]::NotFound
                     throw "Mapping with ID '$MappingId' not found."
                 }
 
@@ -501,6 +541,7 @@ function Invoke-ExecCustomData {
                     }
                 }
             } catch {
+                $StatusCode ??= [HttpStatusCode]::InternalServerError
                 $Result = "Failed to delete mapping: $($_.Exception.Message)"
                 Write-LogMessage -headers $Headers -API $APIName -tenant 'Global' -message $Result -Sev 'Error'
                 $Body = @{
@@ -517,20 +558,29 @@ function Invoke-ExecCustomData {
             try {
                 $MappingId = $Request.Query.id
                 if (!$MappingId) {
+                    $StatusCode = [HttpStatusCode]::BadRequest
                     throw 'Mapping ID is missing in the request query.'
                 }
 
                 # Retrieve the mapping entity
-                $MappingEntity = Get-CIPPAzDataTableEntity @CustomDataMappingsTable -Filter "PartitionKey eq 'Mapping' and RowKey eq '$MappingId'"
+                $MappingEntity = Get-CIPPAzDataTableEntity @CustomDataMappingsTable -Filter "PartitionKey eq 'Mapping' and RowKey eq '$(ConvertTo-CIPPODataFilterValue -Value $MappingId)'"
                 if (!$MappingEntity) {
+                    $StatusCode = [HttpStatusCode]::NotFound
                     throw "Mapping with ID '$MappingId' not found."
                 }
 
                 $Mapping = $MappingEntity.JSON | ConvertFrom-Json
+                try {
+                    Assert-CippTenantAccess -Request $Request -TenantFilter $Mapping.tenantFilter
+                } catch {
+                    $StatusCode = [HttpStatusCode]::Forbidden
+                    throw
+                }
                 $Body = @{
                     Results = $Mapping
                 }
             } catch {
+                $StatusCode ??= [HttpStatusCode]::InternalServerError
                 $Body = @{
                     Results = @(
                         @{
@@ -543,6 +593,7 @@ function Invoke-ExecCustomData {
         }
 
         default {
+            $StatusCode = [HttpStatusCode]::BadRequest
             $Body = @{
                 Results = @(
                     @{
@@ -555,7 +606,7 @@ function Invoke-ExecCustomData {
     }
 
     return ([HttpResponseContext]@{
-            StatusCode = [HttpStatusCode]::OK
+            StatusCode = $StatusCode ?? [HttpStatusCode]::OK
             Body       = $Body
         })
 }

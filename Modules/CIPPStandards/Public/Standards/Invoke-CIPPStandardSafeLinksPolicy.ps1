@@ -18,13 +18,7 @@ function Invoke-CIPPStandardSafeLinksPolicy {
             "mdo_safelinksforOfficeApps"
             "NIST CSF 2.0 (DE.CM-09)"
             "ORCA105"
-            "ORCA106"
-            "ORCA107"
-            "ORCA112"
             "ORCA113"
-            "ORCA114"
-            "ORCA116"
-            "ORCA119"
             "ORCA156"
             "ORCA179"
             "ORCA226"
@@ -33,7 +27,6 @@ function Invoke-CIPPStandardSafeLinksPolicy {
             "ORCA238"
             "CISAMSEXO151"
             "CISAMSEXO152"
-            "CISAMSEXO153"
         ADDEDCOMPONENT
             {"type":"textField","name":"standards.SafeLinksPolicy.name","label":"Policy Name","required":true,"defaultValue":"CIPP Default SafeLinks Policy"}
             {"type":"switch","label":"AllowClickThrough","name":"standards.SafeLinksPolicy.AllowClickThrough"}
@@ -91,7 +84,7 @@ function Invoke-CIPPStandardSafeLinksPolicy {
 
     # Use custom name if provided, otherwise use default for backward compatibility
     $PolicyName = if ($Settings.name) { $Settings.name } else { 'CIPP Default SafeLinks Policy' }
-    $PolicyList = @($PolicyName, 'CIPP Default SafeLinks Policy', 'Default SafeLinks Policy')
+    $PolicyList = if ($PolicyName -eq 'CIPP Default SafeLinks Policy') { @($PolicyName, 'Default SafeLinks Policy') } else { @($PolicyName) }
     $ExistingPolicy = $AllSafeLinksPolicy | Where-Object -Property Name -In $PolicyList | Select-Object -First 1
     if ($null -eq $ExistingPolicy.Name) {
         # No existing policy - use the configured/default name
@@ -104,7 +97,7 @@ function Invoke-CIPPStandardSafeLinksPolicy {
     # templates (PolicyName_Rule), but check for old names for backward compatibility so rules
     # created as "PolicyName Rule" by earlier versions of this standard are adopted, not duplicated
     $DesiredRuleName = "$($PolicyName)_Rule"
-    $RuleList = @($DesiredRuleName, "$PolicyName Rule", 'CIPP Default SafeLinks Rule', 'CIPP Default SafeLinks Policy')
+    $RuleList = if ($PolicyList.Count -gt 1) { @($DesiredRuleName, "$PolicyName Rule", 'CIPP Default SafeLinks Rule', 'CIPP Default SafeLinks Policy') } else { @($DesiredRuleName, "$PolicyName Rule") }
     $ExistingRule = $AllSafeLinksRule | Where-Object -Property Name -In $RuleList | Select-Object -First 1
     if ($null -eq $ExistingRule.Name) {
         # No existing rule - use the derived name

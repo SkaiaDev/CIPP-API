@@ -12,9 +12,11 @@ function New-CIPPBackup {
 
         $ScheduledBackupValues,
         $APIName = 'CIPP Backup',
-        $Headers,
-        [Parameter(Mandatory = $false)] [string] $ConnectionString = $env:AzureWebJobsStorage
+        $Headers
     )
+
+    # Always CIPP's own storage: a caller-chosen account would receive the whole configuration.
+    $ConnectionString = $env:AzureWebJobsStorage
 
     # Validate that TenantFilter is provided for Scheduled backups
     if ($backupType -eq 'Scheduled' -and [string]::IsNullOrEmpty($TenantFilter)) {
@@ -27,6 +29,7 @@ function New-CIPPBackup {
     $TableName = $null
     $PartitionKey = $null
     $ContainerName = $null
+    $CustomerId = $null
 
     try {
         switch ($backupType) {
@@ -36,6 +39,9 @@ function New-CIPPBackup {
                     $BackupTables = @(
                         'AppPermissions'
                         'AccessRoleGroups'
+                        'AccessIPRanges'
+                        'allowedAppRoles'
+                        'allowedUsers'
                         'ApiClients'
                         'CippReplacemap'
                         'CustomPowershellScripts'
@@ -58,6 +64,36 @@ function New-CIPPBackup {
                         'TenantProperties'
                         'TenantGroups'
                         'TenantGroupMembers'
+                        'PartnerTenants'
+                        'BaselineRollouts'
+                        'Baselines'
+                        'BaselineRolloutState'
+                        'BecReports'
+                        'BecResults'
+                        'NhiReports'
+                        'NhiResults'
+                        'Settings'
+                        'trustedIps'
+                        'FeatureFlags'
+                        'SAMRoles'
+                        'CustomDataMappings'
+                        'CippMapping'
+                        'Extensionsconfig'
+                        'CveExceptions'
+                        'CyberInsuranceAttestations'
+                        'ShadowAIConfig'
+                        'AuditLogUserExclusions'
+                        'LicensePricing'
+                        'CippReportTemplates'
+                        'DiagnosticsPresets'
+                        'AlertSnooze'
+                        'UserSettings'
+                        'tenantMode'
+                        'IntegratedAppPackages'
+                        'BaselineAlignment'
+                        'tenantDrift'
+                        'GDAPInvites'
+                        'OffboardingSnapshots'
                     )
                     $CSVfile = foreach ($CSVTable in $BackupTables) {
                         $Table = Get-CippTable -tablename $CSVTable
@@ -69,18 +105,34 @@ function New-CIPPBackup {
                         if ($CSVTable -eq 'Config') {
                             $Entities = $Entities | Where-Object { $_.PartitionKey -ne 'OffloadFunctions' }
                         }
-                        $Entities | Select-Object * -ExcludeProperty DomainAnalyser, table, Timestamp, ETag, Results | Select-Object *, @{l = 'table'; e = { $CSVTable } }
+                        if ($CSVTable -eq 'allowedUsers') {
+                            # Rows prefixed with '_' are user sync bookkeeping, rebuilt on the next sync.
+                            $Entities = $Entities | Where-Object { -not "$($_.RowKey)".StartsWith('_') }
+                        }
+                        $ExcludeProps = if ($CSVTable -in 'BecResults', 'NhiResults') {
+                            @('DomainAnalyser', 'table', 'Timestamp', 'ETag')
+                        } else {
+                            @('DomainAnalyser', 'table', 'Timestamp', 'ETag', 'Results')
+                        }
+                        $Entities | Select-Object * -ExcludeProperty $ExcludeProps | Select-Object *, @{l = 'table'; e = { $CSVTable } }
                     }
-                    # Back up excluded tenant rows (user-configured exclusion state only)
+                    # GDAP tenants are rebuilt from the partner's relationships; exclusions and direct tenants
+                    # exist only in this table, so those rows are the ones kept.
+                    $BackupRows = [System.Collections.Generic.List[object]]::new()
+                    foreach ($Row in $CSVfile) { $BackupRows.Add($Row) }
                     $TenantsTable = Get-CippTable -tablename 'Tenants'
-                    $ExcludedTenants = Get-AzDataTableEntity @TenantsTable -Filter "PartitionKey eq 'Tenants' and Excluded eq true"
-                    if ($ExcludedTenants) {
-                        $CSVfile = @($CSVfile) + @(
-                            $ExcludedTenants | Select-Object PartitionKey, RowKey, customerId, defaultDomainName, displayName, Excluded, ExcludeDate, ExcludeUser | Select-Object *, @{l = 'table'; e = { 'Tenants' } }
-                        )
+                    $TenantRows = Get-AzDataTableEntity @TenantsTable -Filter "PartitionKey eq 'Tenants' and (Excluded eq true or delegatedPrivilegeStatus eq 'directTenant')"
+                    foreach ($TenantRow in $TenantRows) {
+                        $BackupRow = if ($TenantRow.delegatedPrivilegeStatus -eq 'directTenant') {
+                            # Restored as needing a refresh: the token is not part of the backup.
+                            $TenantRow | Select-Object PartitionKey, RowKey, customerId, defaultDomainName, initialDomainName, displayName, delegatedPrivilegeStatus, directTenantUserPrincipalName, @{l = 'directTenantAuthDate'; e = { if ($_.directTenantAuthDate -is [DateTimeOffset]) { $_.directTenantAuthDate.UtcDateTime.ToString('o') } else { $_.directTenantAuthDate } } }, Excluded, ExcludeDate, ExcludeUser, @{l = 'RequiresRefresh'; e = { $true } }
+                        } else {
+                            $TenantRow | Select-Object PartitionKey, RowKey, customerId, defaultDomainName, displayName, Excluded, ExcludeDate, ExcludeUser
+                        }
+                        $BackupRows.Add(($BackupRow | Select-Object *, @{l = 'table'; e = { 'Tenants' } }))
                     }
                     $RowKey = 'CIPPBackup' + '_' + (Get-Date).ToString('yyyy-MM-dd-HHmm')
-                    $BackupData = [string]($CSVfile | ConvertTo-Json -Compress -Depth 100)
+                    $BackupData = [string]($BackupRows | ConvertTo-Json -Compress -Depth 100)
                     $TableName = 'CIPPBackup'
                     $PartitionKey = 'CIPPBackup'
                     $ContainerName = 'cipp-backups'
@@ -95,6 +147,8 @@ function New-CIPPBackup {
             'Scheduled' {
                 try {
                     $RowKey = $TenantFilter + '_' + (Get-Date).ToString('yyyy-MM-dd-HHmm')
+                    $BackupTenant = @(Get-Tenants -TenantFilter $TenantFilter)
+                    if ($BackupTenant.Count -eq 1) { $CustomerId = $BackupTenant[0].customerId }
                     $entity = @{
                         PartitionKey = 'ScheduledBackup'
                         RowKey       = $RowKey
@@ -109,6 +163,7 @@ function New-CIPPBackup {
                             Write-Information "Failed to create backup for $ScheduledBackup - $($_.Exception.Message)"
                         }
                     }
+                    if ($CustomerId) { $entity['customerId'] = $CustomerId }
                     $BackupData = $entity | ConvertTo-Json -Compress -Depth 100
                     $TableName = 'ScheduledBackup'
                     $PartitionKey = 'ScheduledBackup'
@@ -182,6 +237,9 @@ function New-CIPPBackup {
 
         if ($TenantFilter) {
             $entity['TenantFilter'] = $TenantFilter
+        }
+        if ($CustomerId) {
+            $entity['customerId'] = $CustomerId
         }
 
         $Table = Get-CippTable -tablename $TableName

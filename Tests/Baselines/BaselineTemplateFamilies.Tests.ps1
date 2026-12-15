@@ -12,7 +12,7 @@
 
 BeforeAll {
     $script:RepoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
-    $Baselines = Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Baselines'
+    $Baselines = Join-Path $script:RepoRoot 'Modules/CIPPBaselines/Public'
 
     function New-CIPPDbRequest { param($TenantFilter, $Type) }
     function Write-LogMessage { param($API, $tenant, $message, $Sev, $LogData) }
@@ -23,20 +23,25 @@ BeforeAll {
     # The real one is [CmdletBinding()], which is what lets the hook pass -ErrorAction Stop.
     function Compare-CIPPSensitiveInfoType { [CmdletBinding()] param($TenantFilter, $Template) }
     function Set-CIPPSensitivityLabel { param($TenantFilter, $Template, $APIName, $Headers) }
-    function Set-CIPPRetentionCompliancePolicy { param($TenantFilter, $Template, $APIName, $Headers) }
+    function Set-CIPPRetentionCompliancePolicy { param($TenantFilter, $Template, $APIName, $Headers, [switch]$PreservationLock) }
     function Set-CIPPSensitiveInfoType { param($TenantFilter, $Template, $APIName, $Headers) }
+    function Get-CIPPTextReplacement { param($Text, $TenantFilter, [switch]$EscapeForJson) $Text }
+    function New-ExoRequest { param($tenantid, $cmdlet, $cmdParams, $useSystemMailbox) }
 
     . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Get-CIPPIntuneCompareExclusions.ps1')
     . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Compare-CIPPIntuneObject.ps1')
-    . (Join-Path $Baselines 'Get-CIPPBaselineCacheRows.ps1')
-    . (Join-Path $Baselines 'Test-CIPPBaselineCacheCollected.ps1')
-    . (Join-Path $Baselines 'Get-CIPPBaselineSensitivityLabelTemplateState.ps1')
-    . (Join-Path $Baselines 'Get-CIPPBaselineRetentionCompliancePolicyTemplateState.ps1')
-    . (Join-Path $Baselines 'Get-CIPPBaselineSensitiveInfoTypeTemplateState.ps1')
-    . (Join-Path $Baselines 'Get-CIPPBaselineTransportRuleTemplateState.ps1')
-    . (Join-Path $Baselines 'Invoke-CIPPBaselineSensitivityLabelTemplate.ps1')
-    . (Join-Path $Baselines 'Invoke-CIPPBaselineRetentionCompliancePolicyTemplate.ps1')
-    . (Join-Path $Baselines 'Invoke-CIPPBaselineSensitiveInfoTypeTemplate.ps1')
+    . (Join-Path $Baselines 'Helpers/Get-CIPPBaselineCommand.ps1')
+    . (Join-Path $Baselines 'Helpers/Get-CIPPBaselineCacheRows.ps1')
+    . (Join-Path $Baselines 'Helpers/Test-CIPPBaselineCacheCollected.ps1')
+    . (Join-Path $Baselines 'PrepareHooks/Get-CIPPBaselineSensitivityLabelTemplateState.ps1')
+    . (Join-Path $Baselines 'PrepareHooks/Get-CIPPBaselineRetentionCompliancePolicyTemplateState.ps1')
+    . (Join-Path $Baselines 'PrepareHooks/Get-CIPPBaselineSensitiveInfoTypeTemplateState.ps1')
+    . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Resolve-CIPPTransportRuleTemplate.ps1')
+    . (Join-Path $Baselines 'PrepareHooks/Get-CIPPBaselineTransportRuleTemplateState.ps1')
+    . (Join-Path $Baselines 'Executors/Invoke-CIPPBaselineTransportRuleTemplate.ps1')
+    . (Join-Path $Baselines 'Executors/Invoke-CIPPBaselineSensitivityLabelTemplate.ps1')
+    . (Join-Path $Baselines 'Executors/Invoke-CIPPBaselineRetentionCompliancePolicyTemplate.ps1')
+    . (Join-Path $Baselines 'Executors/Invoke-CIPPBaselineSensitiveInfoTypeTemplate.ps1')
 
     $script:Tenant = 'contoso.onmicrosoft.com'
 
@@ -132,6 +137,20 @@ Describe 'Get-CIPPBaselineRetentionCompliancePolicyTemplateState' {
         Mock New-CIPPDbRequest { @(@{ Name = '7 Year Retention' } | ConvertTo-Cached) }
         $Prepared = Get-CIPPBaselineRetentionCompliancePolicyTemplateState -Item $script:RetentionItem -TenantFilter $script:Tenant
         (Get-Verdict -Expected $Prepared.Expected -Current $Prepared.Current).Count | Should -Be 0
+    }
+
+    It 'is compliant when the policy is a classic Teams-only policy' {
+        Mock New-CIPPDbRequest { @(@{ Name = '7 Year Retention'; Type = 'Hold'; TeamsPolicy = $true } | ConvertTo-Cached) }
+        $Prepared = Get-CIPPBaselineRetentionCompliancePolicyTemplateState -Item $script:RetentionItem -TenantFilter $script:Tenant
+        (Get-Verdict -Expected $Prepared.Expected -Current $Prepared.Current).Count | Should -Be 0
+    }
+
+    It 'reports the policy missing when only an app retention policy has its name' {
+        Mock New-CIPPDbRequest { @(@{ Name = '7 Year Retention'; Type = 'AppRetention'; Applications = @('User:TeamsChatUserInteractions') } | ConvertTo-Cached) }
+        $Prepared = Get-CIPPBaselineRetentionCompliancePolicyTemplateState -Item $script:RetentionItem -TenantFilter $script:Tenant
+        $Prepared.Current.missingPolicies | Should -Contain '7 Year Retention'
+        @($Prepared.Current.templateBodies).Count | Should -Be 1
+        (Get-Verdict -Expected $Prepared.Expected -Current $Prepared.Current).Count | Should -BeGreaterThan 0
     }
 
     It 'reports a policy the tenant does not have as drift' {
@@ -261,6 +280,52 @@ Describe 'Get-CIPPBaselineTransportRuleTemplateState' {
         @($Prepared.Current.ruleBodies).Count | Should -Be 1
         $Prepared.Current.ruleBodies[0].FromScope | Should -Be 'InOrganization'
     }
+
+    It 'overwrites an existing rule without Enabled and applies the state with <Expected>' -ForEach @(
+        @{ Enabled = $true; Expected = 'Enable-TransportRule' }
+        @{ Enabled = $false; Expected = 'Disable-TransportRule' }
+    ) {
+        Mock New-ExoRequest { }
+        $Current = [PSCustomObject]@{ ruleBodies = @([PSCustomObject]@{ name = 'Tag'; PrependSubject = '[EXT] '; Enabled = $Enabled }); deployedNames = @('Tag') }
+        Invoke-CIPPBaselineTransportRuleTemplate -Remediate ([PSCustomObject]@{ overwrite = $true }) -TenantFilter $script:Tenant -Current $Current
+        Should -Invoke New-ExoRequest -Times 1 -Exactly -ParameterFilter {
+            $cmdlet -eq 'Set-TransportRule' -and -not $cmdParams.ContainsKey('Enabled') -and $cmdParams.Identity -eq 'Tag'
+        }
+        Should -Invoke New-ExoRequest -Times 1 -Exactly -ParameterFilter { $cmdlet -eq $Expected -and $cmdParams.Identity -eq 'Tag' }
+    }
+
+    It 'updates a rule the stale cache missed when overwrite is on, and leaves it when off (overwrite <Overwrite>)' -ForEach @(
+        @{ Overwrite = $true; SetCalls = 1 }
+        @{ Overwrite = $false; SetCalls = 0 }
+    ) {
+        Mock New-ExoRequest { throw "|System.ArgumentException|A rule with this name already exists. (Parameter 'Name')" } -ParameterFilter { $cmdlet -eq 'New-TransportRule' }
+        Mock New-ExoRequest { }
+        $Current = [PSCustomObject]@{ ruleBodies = @([PSCustomObject]@{ name = 'Tag'; PrependSubject = '[EXT] ' }); deployedNames = @() }
+        { Invoke-CIPPBaselineTransportRuleTemplate -Remediate ([PSCustomObject]@{ overwrite = $Overwrite }) -TenantFilter $script:Tenant -Current $Current } | Should -Not -Throw
+        Should -Invoke New-ExoRequest -Times $SetCalls -Exactly -ParameterFilter { $cmdlet -eq 'Set-TransportRule' -and $cmdParams.Identity -eq 'Tag' }
+    }
+
+    It 'still fails a create that errors for another reason' {
+        Mock New-ExoRequest { throw 'Access denied' }
+        $Current = [PSCustomObject]@{ ruleBodies = @([PSCustomObject]@{ name = 'Tag' }); deployedNames = @() }
+        { Invoke-CIPPBaselineTransportRuleTemplate -Remediate ([PSCustomObject]@{ overwrite = $true }) -TenantFilter $script:Tenant -Current $Current } | Should -Throw '*Access denied*'
+    }
+
+    It 'grades and deploys the template under its resolved %variables%' {
+        Mock Get-CIPPTextReplacement { $Text -replace '%tenantname%', 'Contoso' }
+        Mock Get-CIPPAzDataTableEntity { [PSCustomObject]@{ RowKey = 'tpl-t'; JSON = '{"name":"%tenantname% Block Autoforward","PrependSubject":"[%tenantname%] "}' } }
+        Mock New-CIPPDbRequest { @(@{ Identity = 'x'; DisplayName = 'Contoso Block Autoforward'; Name = 'y' } | ConvertTo-Cached) }
+        $Prepared = Get-CIPPBaselineTransportRuleTemplateState -Item $script:TransportItem -TenantFilter $script:Tenant
+        (Get-Verdict -Expected $Prepared.Expected -Current $Prepared.Current).Count | Should -Be 0
+
+        Mock New-CIPPDbRequest { @() }
+        Mock New-ExoRequest { }
+        $Prepared = Get-CIPPBaselineTransportRuleTemplateState -Item $script:TransportItem -TenantFilter $script:Tenant
+        Invoke-CIPPBaselineTransportRuleTemplate -Remediate ([PSCustomObject]@{}) -TenantFilter $script:Tenant -Current $Prepared.Current
+        Should -Invoke New-ExoRequest -Times 1 -Exactly -ParameterFilter {
+            $cmdlet -eq 'New-TransportRule' -and $cmdParams.name -eq 'Contoso Block Autoforward' -and $cmdParams.PrependSubject -eq '[Contoso] '
+        }
+    }
 }
 
 Describe 'Template family executors' {
@@ -275,11 +340,40 @@ Describe 'Template family executors' {
         Should -Invoke Set-CIPPSensitivityLabel -Times 1 -Exactly
     }
 
+    It 'deploys every label template and then fails the run when one was refused' {
+        Mock Set-CIPPSensitivityLabel {
+            if ($Template.Name -eq 'A') { "Could not deploy sensitivity label 'A' to $($TenantFilter): Cannot convert value" } else { "Created sensitivity label '$($Template.Name)' in $TenantFilter." }
+        }
+        $Current = [PSCustomObject]@{ missingLabels = @('A', 'B'); templateBodies = @([PSCustomObject]@{ Name = 'A' }, [PSCustomObject]@{ Name = 'B' }) }
+        { Invoke-CIPPBaselineSensitivityLabelTemplate -Remediate $null -TenantFilter $script:Tenant -Current $Current } | Should -Throw "Could not deploy sensitivity label 'A'*"
+        Should -Invoke Set-CIPPSensitivityLabel -Times 2 -Exactly
+    }
+
+    It 'does not fail the run for a label whose policy does not exist yet' {
+        Mock Set-CIPPSensitivityLabel { "Created sensitivity label 'B' in $TenantFilter. It is not published yet: label policy 'P' does not exist in $TenantFilter and this template names no location to create it with." }
+        $Current = [PSCustomObject]@{ missingLabels = @('B'); templateBodies = @([PSCustomObject]@{ Name = 'B' }) }
+        { Invoke-CIPPBaselineSensitivityLabelTemplate -Remediate $null -TenantFilter $script:Tenant -Current $Current } | Should -Not -Throw
+    }
+
     It 'rewrites the selected retention policy even when it is already present' {
         Mock Set-CIPPRetentionCompliancePolicy { }
         $Current = [PSCustomObject]@{ missingPolicies = @(); templateBodies = @([PSCustomObject]@{ Name = 'A' }) }
         Invoke-CIPPBaselineRetentionCompliancePolicyTemplate -Remediate $null -TenantFilter $script:Tenant -Current $Current
         Should -Invoke Set-CIPPRetentionCompliancePolicy -Times 1 -Exactly
+    }
+
+    It 'deploys every retention template and then fails the run when one failed' {
+        Mock Set-CIPPRetentionCompliancePolicy { if ($Template.Name -eq 'A') { throw 'rule A failed' } }
+        $Current = [PSCustomObject]@{ missingPolicies = @(); templateBodies = @([PSCustomObject]@{ Name = 'A' }, [PSCustomObject]@{ Name = 'B' }) }
+        { Invoke-CIPPBaselineRetentionCompliancePolicyTemplate -Remediate $null -TenantFilter $script:Tenant -Current $Current } | Should -Throw 'rule A failed'
+        Should -Invoke Set-CIPPRetentionCompliancePolicy -Times 2 -Exactly
+    }
+
+    It 'never asks for Preservation Lock, even for a retention template that holds it' {
+        Mock Set-CIPPRetentionCompliancePolicy { }
+        $Current = [PSCustomObject]@{ missingPolicies = @(); templateBodies = @([PSCustomObject]@{ Name = 'A'; RestrictiveRetention = $true }) }
+        Invoke-CIPPBaselineRetentionCompliancePolicyTemplate -Remediate $null -TenantFilter $script:Tenant -Current $Current
+        Should -Invoke Set-CIPPRetentionCompliancePolicy -Times 1 -Exactly -ParameterFilter { -not $PreservationLock }
     }
 
     It 'writes only the SITs the hook marked remediable' {
@@ -292,14 +386,14 @@ Describe 'Template family executors' {
         Should -Invoke Set-CIPPSensitiveInfoType -Times 0 -Exactly
     }
 
-    It 'logs a SIT deploy that did not report Created or Updated as an error' {
+    It 'deploys every SIT template and then fails the run when one did not report Created or Updated' {
         # Set-CIPPSensitiveInfoType reports failure in its return string rather than by
         # throwing, so a failed deploy is silent unless the result is inspected.
-        Mock Set-CIPPSensitiveInfoType { 'Failed to deploy Employee ID: rule pack rejected' }
+        Mock Set-CIPPSensitiveInfoType { if ($Template.Name -eq 'Employee ID') { 'Could not deploy SIT ''Employee ID'': rule pack rejected' } else { "Created SIT '$($Template.Name)'" } }
         Mock Write-LogMessage { }
-        $Current = [PSCustomObject]@{ remediableTemplates = @([PSCustomObject]@{ Name = 'Employee ID' }) }
-        Invoke-CIPPBaselineSensitiveInfoTypeTemplate -Remediate $null -TenantFilter $script:Tenant -Current $Current
-        Should -Invoke Write-LogMessage -Times 1 -Exactly -ParameterFilter { $Sev -eq 'Error' }
+        $Current = [PSCustomObject]@{ remediableTemplates = @([PSCustomObject]@{ Name = 'Employee ID' }, [PSCustomObject]@{ Name = 'Badge' }) }
+        { Invoke-CIPPBaselineSensitiveInfoTypeTemplate -Remediate $null -TenantFilter $script:Tenant -Current $Current } | Should -Throw "Could not deploy SIT 'Employee ID'*"
+        Should -Invoke Set-CIPPSensitiveInfoType -Times 2 -Exactly
     }
 
     It 'does nothing at all when there is nothing to deploy' {

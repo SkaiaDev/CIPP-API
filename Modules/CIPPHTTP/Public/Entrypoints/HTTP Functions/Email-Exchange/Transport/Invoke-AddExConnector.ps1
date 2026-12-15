@@ -13,19 +13,26 @@ function Invoke-AddExConnector {
 
 
 
-    $ConnectorType = ($Request.Body.PowerShellCommand | ConvertFrom-Json).cippConnectorType
-    $RequestParams = $Request.Body.PowerShellCommand | ConvertFrom-Json | Select-Object -Property * -ExcludeProperty GUID, cippConnectorType, SenderRewritingEnabled
-    if (-not $RequestParams.comment) { $RequestParams | Add-Member -NotePropertyValue 'no comment' -NotePropertyName comment -Force }
+    $Template = $Request.Body.PowerShellCommand | ConvertFrom-Json
+    $ConnectorType = $Template.cippConnectorType
+    $ExcludeProperties = [System.Collections.Generic.List[string]]::new()
+    $ExcludeProperties.Add('GUID')
+    $ExcludeProperties.Add('cippConnectorType')
+    # Sender rewriting only applies to on-premises connectors.
+    if ($Template.ConnectorType -ne 'OnPremises') { $ExcludeProperties.Add('SenderRewritingEnabled') }
+    if ([string]::IsNullOrWhiteSpace($Template.Comment)) { $ExcludeProperties.Add('Comment') }
+    $RequestParams = $Template | Select-Object -Property * -ExcludeProperty $ExcludeProperties
     $Tenants = ($Request.Body.selectedTenants).value
 
     $AllowedTenants = Test-CippAccess -Request $Request -TenantList
 
-    if ($AllowedTenants -ne 'AllTenants') {
+    if ('AllTenants' -notin $AllowedTenants) {
         $AllTenants = Get-Tenants -IncludeErrors
         $AllowedTenantList = $AllTenants | Where-Object { $_.customerId -in $AllowedTenants }
         $Tenants = $Tenants | Where-Object { $_ -in $AllowedTenantList.defaultDomainName }
     }
 
+    $Failed = 0
     $Result = foreach ($TenantFilter in $Tenants) {
         try {
             # Copy per tenant so one tenant's resolved %variable% values never feed the next tenant's replacement.
@@ -37,6 +44,7 @@ function Invoke-AddExConnector {
             "Successfully created Connector for $TenantFilter."
             Write-LogMessage -headers $Headers -API $APIName -tenant $TenantFilter -message "Successfully created Connector for $TenantFilter." -sev 'Info'
         } catch {
+            $Failed++
             $ErrorMessage = Get-CippException -Exception $_
             "Could not create Connector for $($TenantFilter): $($ErrorMessage.NormalizedError)"
             Write-LogMessage -headers $Headers -API $APIName -tenant $TenantFilter -message "Could not create Connector for $($TenantFilter): $($ErrorMessage.NormalizedError)" -sev 'Error'
@@ -44,7 +52,7 @@ function Invoke-AddExConnector {
     }
 
     return ([HttpResponseContext]@{
-            StatusCode = [HttpStatusCode]::OK
+            StatusCode = Get-CippBulkStatusCode -Total @($Tenants).Count -Failed $Failed
             Body       = @{Results = @($Result) }
         })
 

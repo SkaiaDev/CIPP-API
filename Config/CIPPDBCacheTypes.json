@@ -55,9 +55,9 @@
     "description": "Authentication methods policy configuration"
   },
   {
-    "type": "DeviceSettings",
-    "friendlyName": "Device Settings",
-    "description": "Device management settings"
+    "type": "DirectoryRecommendationConfiguration",
+    "friendlyName": "Recommendation Settings",
+    "description": "Whether Entra emails admins about new recommendations"
   },
   {
     "type": "DirectoryRecommendations",
@@ -85,6 +85,11 @@
     "description": "Cross-tenant access policy configuration"
   },
   {
+    "type": "CrossTenantPartners",
+    "friendlyName": "Cross-Tenant Partner Organisations",
+    "description": "Cross-tenant access settings for each partner organisation"
+  },
+  {
     "type": "DefaultAppManagementPolicy",
     "friendlyName": "Default App Management Policy",
     "description": "Default application management policy"
@@ -105,6 +110,12 @@
     "description": "Microsoft Secure Score and control profiles"
   },
   {
+    "type": "SecureScoreSummary",
+    "collectedBy": "SecureScore",
+    "friendlyName": "Secure Score Summary",
+    "description": "Compact per-tenant secure score, history and per-control results used by the All Tenants secure score views"
+  },
+  {
     "type": "PIMSettings",
     "friendlyName": "PIM Settings",
     "description": "Privileged Identity Management settings and assignments"
@@ -118,6 +129,11 @@
     "type": "RoleEligibilitySchedules",
     "friendlyName": "Role Eligibility Schedules",
     "description": "PIM role eligibility schedules"
+  },
+  {
+    "type": "PIMGroupEligibilitySchedules",
+    "friendlyName": "PIM for Groups Eligibility",
+    "description": "Who is eligible for membership or ownership of role-assignable groups through PIM for Groups, with the users inside eligible groups"
   },
   {
     "type": "RoleManagementPolicies",
@@ -138,6 +154,11 @@
     "type": "RoleAssignments",
     "friendlyName": "Role Assignments",
     "description": "All active directory role assignments with their principal, including custom roles and administrative unit scopes"
+  },
+  {
+    "type": "GDAPAccessAssignments",
+    "friendlyName": "GDAP Access Assignments",
+    "description": "For a partner tenant: the roles each of its security groups holds in customer tenants through active GDAP relationships, and in how many customers"
   },
   {
     "type": "AdministrativeUnits",
@@ -163,6 +184,41 @@
     "type": "UserRegistrationDetails",
     "friendlyName": "User Registration Details",
     "description": "MFA registration details for users"
+  },
+  {
+    "type": "ServicePrincipalSignInActivities",
+    "friendlyName": "Service Principal Sign-In Activity",
+    "description": "Last sign-in of every app, delegated or app-only (Entra ID P1)"
+  },
+  {
+    "type": "AppCredentialSignInActivities",
+    "friendlyName": "App Credential Sign-In Activity",
+    "description": "Last sign-in of every app secret and certificate that signed in (Entra ID P1)"
+  },
+  {
+    "type": "AppFederatedCredentials",
+    "friendlyName": "App Federated Credentials",
+    "description": "Federated identity credentials on app registrations: the issuer and subject whose tokens sign in as the app"
+  },
+  {
+    "type": "AppCredentialChanges",
+    "friendlyName": "App Credential Changes",
+    "description": "Secrets and certificates added to apps in the last 30 days and who added them (Entra ID P1)"
+  },
+  {
+    "type": "ServicePrincipalRoleChanges",
+    "friendlyName": "Service Principal Role Changes",
+    "description": "Directory roles and group memberships given to apps in the last 30 days and who gave them (Entra ID P1)"
+  },
+  {
+    "type": "DelegatedGrantChanges",
+    "friendlyName": "Delegated Grant Changes",
+    "description": "Delegated permission grants added in the last 30 days and who added them, a user or an app (Entra ID P1)"
+  },
+  {
+    "type": "LicenseChanges",
+    "friendlyName": "Licence Changes",
+    "description": "Licences added to and removed from users in the last 30 days and who made the change, a user or an app (Entra ID P1)"
   },
   {
     "type": "OAuth2PermissionGrants",
@@ -225,6 +281,11 @@
     "description": "Exchange Online DKIM signing configuration"
   },
   {
+    "type": "ExoActiveSyncOrganizationSettings",
+    "friendlyName": "ActiveSync Organization Settings",
+    "description": "Default access level for new mobile devices (Allow, Block or Quarantine)"
+  },
+  {
     "type": "ExoOrganizationConfig",
     "friendlyName": "Exchange Organization Config",
     "description": "Exchange Online organization configuration"
@@ -233,6 +294,16 @@
     "type": "ExoAcceptedDomains",
     "friendlyName": "Exchange Accepted Domains",
     "description": "Exchange Online accepted domains"
+  },
+  {
+    "type": "ExoApplicationAccessPolicies",
+    "friendlyName": "Exchange Application Access Policies",
+    "description": "Exchange application access policies: the app, RestrictAccess or DenyAccess, the group it applies to and whether it is valid"
+  },
+  {
+    "type": "ExoAppRoleAssignments",
+    "friendlyName": "Exchange Application Role Assignments",
+    "description": "Exchange RBAC for Applications role assignments: the app, the Application role, its management scope or administrative unit and when it was created"
   },
   {
     "type": "ExoHostedContentFilterPolicy",
@@ -270,6 +341,11 @@
     "description": "Exchange Online sharing policies"
   },
   {
+    "type": "ExoOrganizationRelationship",
+    "friendlyName": "Exchange Organization Relationship",
+    "description": "Exchange Online organization relationships (cross-tenant free/busy and MailTips)"
+  },
+  {
     "type": "ExoAdminAuditLogConfig",
     "friendlyName": "Exchange Admin Audit Log Config",
     "description": "Exchange Online admin audit log configuration"
@@ -305,6 +381,11 @@
     "description": "High Volume Email accounts"
   },
   {
+    "type": "MobileDevices",
+    "friendlyName": "Mobile Devices",
+    "description": "Exchange ActiveSync and Outlook mobile devices with their access state"
+  },
+  {
     "type": "CASMailboxes",
     "friendlyName": "CAS Mailboxes",
     "description": "Client Access Server mailbox settings"
@@ -313,6 +394,16 @@
     "type": "ExoCASMailboxSmtpAuth",
     "friendlyName": "CAS Mailbox SMTP AUTH Overrides",
     "description": "Mailboxes with SMTP AUTH explicitly enabled despite the tenant default"
+  },
+  {
+    "type": "ExoMailboxAuditBypass",
+    "friendlyName": "Mailbox Audit Bypass",
+    "description": "Accounts with mailbox audit bypass enabled, whose actions are not written to mailbox audit logs"
+  },
+  {
+    "type": "MailboxMessageConfiguration",
+    "friendlyName": "Mailbox Message Configuration",
+    "description": "Outlook on the web compose settings (font, undo send, From/Bcc, read receipts) of every user and shared mailbox (collected on demand)"
   },
   {
     "type": "MailboxUsage",
@@ -339,6 +430,16 @@
     "type": "OneDriveLongPaths",
     "friendlyName": "OneDrive Long Paths",
     "description": "Per-user counts of OneDrive paths that may exceed Windows 260-character sync limits or the cloud 400-character ceiling (no file or folder names stored)"
+  },
+  {
+    "type": "OneDriveQuotas",
+    "friendlyName": "OneDrive Quotas",
+    "description": "OneDrive storage quota per enabled licensed user, collected on demand for the OneDrive licensed quota baseline"
+  },
+  {
+    "type": "OneDriveRootShortcuts",
+    "friendlyName": "OneDrive Root Shortcuts",
+    "description": "SharePoint library shortcuts still in each enabled member's OneDrive root (summary row of users and shortcuts to move); collected on demand by the MigrateOneDriveShortcuts baseline"
   },
   {
     "type": "SharePointSiteListing",
@@ -432,6 +533,11 @@
     "description": "BitLocker encryption states for managed devices; Windows 365 Cloud PCs are marked encryptedByPlatform"
   },
   {
+    "type": "ManagedDeviceProtectionStates",
+    "friendlyName": "Managed Device Defender State",
+    "description": "Microsoft Defender antivirus state reported by each Intune managed device"
+  },
+  {
     "type": "IntuneAppProtectionPolicies",
     "friendlyName": "Intune App Protection Policies",
     "description": "Intune app protection policies for iOS and Android"
@@ -477,6 +583,16 @@
     "description": "All Defender CVEs for Devices"
   },
   {
+    "type": "DefenderMachines",
+    "friendlyName": "Defender Devices",
+    "description": "Devices in Microsoft Defender for Endpoint with their health and antivirus status"
+  },
+  {
+    "type": "DefenderIndicators",
+    "friendlyName": "Defender Indicators",
+    "description": "Custom file, certificate, IP, URL and domain indicators in Microsoft Defender for Endpoint"
+  },
+  {
     "type": "AdminReportSettings",
     "friendlyName": "Admin Report Settings",
     "description": "Microsoft 365 admin report settings including display of concealed names in reports"
@@ -489,7 +605,7 @@
   {
     "type": "SPOSites",
     "friendlyName": "SharePoint Site Settings",
-    "description": "Per-site SharePoint admin settings (site owner, sharing controls, lifecycle, version policy, People Picker, unmanaged-device access) for every site collection, keyed by site id"
+    "description": "Per-site SharePoint settings (URL, title, template, guest People Picker suggestions) for every site collection, keyed by site id"
   },
   {
     "type": "PeopleInsights",
@@ -633,6 +749,11 @@
     "description": "Exchange Online Message Encryption (OME) branding configurations"
   },
   {
+    "type": "ExoIRMConfiguration",
+    "friendlyName": "Exchange IRM Configuration",
+    "description": "Exchange Online IRM configuration including Azure RMS licensing and simplified client access"
+  },
+  {
     "type": "ExoMailboxPlans",
     "friendlyName": "Exchange Mailbox Plans",
     "description": "Mailbox plans with recipient limits and send/receive sizes normalized to MB"
@@ -681,9 +802,21 @@
     "description": "Advanced delivery URL allow entries for phishing simulations"
   },
   {
+    "type": "ExoSecOpsOverridePolicy",
+    "collectedBy": "ExoSecOpsConfig",
+    "friendlyName": "SecOps Override Policy",
+    "description": "Advanced delivery SecOps mailbox override policy"
+  },
+  {
+    "type": "ExoSecOpsOverrideRule",
+    "collectedBy": "ExoSecOpsConfig",
+    "friendlyName": "SecOps Override Rule",
+    "description": "Advanced delivery SecOps mailbox override rule and the policy it is bound to"
+  },
+  {
     "type": "ComplianceRetentionPolicies",
     "friendlyName": "Retention Compliance Policies",
-    "description": "Microsoft Purview retention compliance policies from the compliance portal"
+    "description": "Microsoft Purview retention compliance policies from the compliance portal, including Teams, Viva Engage and Copilot (app retention) policies"
   },
   {
     "type": "ComplianceRetentionRules",
@@ -699,6 +832,12 @@
     "type": "ExoLabels",
     "friendlyName": "Compliance Sensitivity Labels",
     "description": "Microsoft Purview sensitivity labels from the Security & Compliance endpoint"
+  },
+  {
+    "type": "ExoLabelPolicies",
+    "collectedBy": "ExoLabels",
+    "friendlyName": "Compliance Sensitivity Label Policies",
+    "description": "Microsoft Purview sensitivity label policies from the Security & Compliance endpoint"
   },
   {
     "type": "DlpComplianceRules",
@@ -733,8 +872,46 @@
     "description": "Refreshes every cache type that feeds the group usage report (groups, Conditional Access, Intune, roles, app assignments, licenses, transport rules); writes no rows of its own"
   },
   {
+    "type": "NetworkAccess",
+    "friendlyName": "Global Secure Access",
+    "description": "Global Secure Access onboarding status, traffic forwarding profiles with their policy groups and assignment, and Conditional Access signaling"
+  },
+  {
+    "type": "NetworkAccessFiltering",
+    "friendlyName": "Global Secure Access Filtering",
+    "description": "Global Secure Access web content filtering profiles with their policy links and Conditional Access policies, and filtering policies with their rules"
+  },
+  {
     "type": "RolesAndAssignments",
     "friendlyName": "Roles & Assignments Sources",
     "description": "Refreshes every cache type that feeds the Roles & Assignments page (directory roles, role definitions, role assignments, administrative units, PIM schedules and policies); writes no rows of its own"
+  },
+  {
+    "type": "PlannerUserPolicies",
+    "friendlyName": "Planner User Policies",
+    "description": "Planner tenant-admin UserPolicy (block deleting tasks not created by self) for each enabled Planner-licensed member; collected on demand by the PlannerBlockTaskDelete baseline"
+  },
+  {
+    "type": "IntegratedApps",
+    "friendlyName": "Integrated Apps",
+    "description": "Microsoft 365 admin center Integrated apps: deployed apps, blocked store apps and org-wide app settings"
+  },
+  {
+    "type": "IntegratedAppsBlocked",
+    "collectedBy": "IntegratedApps",
+    "friendlyName": "Blocked Integrated Apps",
+    "description": "Store apps blocked for the whole organization in Integrated apps"
+  },
+  {
+    "type": "IntegratedAppSettings",
+    "collectedBy": "IntegratedApps",
+    "friendlyName": "Integrated Apps Settings",
+    "description": "Org-wide Integrated apps settings: Microsoft, third-party, certified-only and custom apps"
+  },
+  {
+    "type": "IntegratedAppsOutlook",
+    "collectedBy": "IntegratedApps",
+    "friendlyName": "Integrated Apps Outlook Add-ins",
+    "description": "Outlook add-ins installed for the organization through Exchange Online (Get-App -OrganizationApp)"
   }
 ]

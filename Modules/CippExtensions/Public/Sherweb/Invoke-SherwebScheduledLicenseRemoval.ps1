@@ -4,8 +4,9 @@ function Invoke-SherwebScheduledLicenseRemoval {
         Decreases a Sherweb subscription quantity, but only when unassigned licenses are available.
 
     .DESCRIPTION
-        Designed to run as a scheduled task shortly before a subscription's renewal date (inside
-        the cancellation window). Checks the actual license assignment state in the tenant first:
+        Designed to run as a scheduled task shortly after a subscription's renewal date, inside the
+        window in which Sherweb accepts decreases on committed (NCE) subscriptions. Checks the actual
+        license assignment state in the tenant first:
         the Sherweb product is matched to its Microsoft 365 SKU by product name via the cached
         license overview, and live assignment counts come from Graph subscribedSkus. The decrease
         only executes when at least the requested number of licenses is unassigned; otherwise the
@@ -49,10 +50,7 @@ function Invoke-SherwebScheduledLicenseRemoval {
         # license overview. If the product cannot be matched unambiguously, do nothing - a
         # wrong-SKU decrease is worse than a skipped one.
         $LicenseOverview = @(New-CIPPDbRequest -TenantFilter $TenantFilter -Type 'LicenseOverview')
-        $Matched = @($LicenseOverview | Where-Object { $_.License -eq $ProductName })
-        if ($Matched.Count -eq 0) {
-            $Matched = @($LicenseOverview | Where-Object { $_.License -and ($_.License -like "*$ProductName*" -or $ProductName -like "*$($_.License)*") })
-        }
+        $Matched = @(Get-SherwebLicenseMatch -ProductName $ProductName -LicenseOverview $LicenseOverview)
         if ($Matched.Count -ne 1) {
             $Result = "Scheduled license decrease skipped for '$ProductName' ($SKU): could not unambiguously match the product to a Microsoft 365 SKU (found $($Matched.Count) matches in the license overview), so the unassigned license check cannot be performed. No changes were made."
             Write-LogMessage -API 'Scheduler_Sherweb' -tenant $TenantFilter -message $Result -sev Warning

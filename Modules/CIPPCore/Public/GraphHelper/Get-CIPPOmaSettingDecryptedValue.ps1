@@ -38,7 +38,7 @@ function Get-CIPPOmaSettingDecryptedValue {
     )
 
     try {
-        Write-Host "Checking for encrypted OMA settings in device configuration: $($DeviceConfiguration.displayName)"
+        Write-Information "Checking for encrypted OMA settings in device configuration: $($DeviceConfiguration.displayName)"
         # Check if the device configuration has OMA settings
         if (-not $DeviceConfiguration.omaSettings -or $DeviceConfiguration.omaSettings.Count -eq 0) {
             Write-Verbose 'No OMA settings found in device configuration'
@@ -102,7 +102,7 @@ function Get-CIPPOmaSettingDecryptedValue {
                 }
             }
             # Also check for the placeholder value PGEvPg== (base64 encoded '<a/>')
-            elseif ($omaSetting.value -eq 'PGEvPg==') {
+            elseif ("$($omaSetting.value)" -eq 'PGEvPg==') {
                 Write-Warning "Found placeholder value (PGEvPg==) for OMA setting '$($omaSetting.displayName)' but no secretReferenceValueId. This setting may not be decryptable."
             }
         }

@@ -20,15 +20,11 @@ function Invoke-ListSitePermissions {
     $SiteUrl = $Request.Query.SiteUrl ?? $Request.Body.SiteUrl
     $ListId = $Request.Query.ListId ?? $Request.Body.ListId
 
-    # A SharePoint principal is a guest/external identity when either guest flag is set or the
-    # claims login carries the external-user or spo-guest marker.
-    function Test-SPGuestPrincipal($Principal) {
-        [bool]$Principal.IsShareByEmailGuestUser -or [bool]$Principal.IsEmailAuthenticationGuestUser -or $Principal.LoginName -match '(?i)#ext#|urn%3aspo%3aguest'
+    if ([string]::IsNullOrWhiteSpace($SiteUrl)) {
+        return ([HttpResponseContext]@{ StatusCode = [HttpStatusCode]::BadRequest; Body = @{ 'Results' = 'SiteUrl is required.' } })
     }
 
     try {
-        if ([string]::IsNullOrWhiteSpace($SiteUrl)) { throw 'SiteUrl is required.' }
-
         $RestContext = Resolve-CIPPSharePointRestContext -TenantFilter $TenantFilter -SiteUrl $SiteUrl
         $Scope = $RestContext.Scope
         $JsonAccept = $RestContext.Headers
@@ -73,7 +69,7 @@ function Invoke-ListSitePermissions {
                         Email             = $Member.Email
                         UserPrincipalName = if ($Member.PrincipalType -eq 1 -and $Member.LoginName) { ($Member.LoginName -split '\|')[-1] } else { $null }
                         PrincipalType     = $PrincipalType
-                        IsGuest           = (Test-SPGuestPrincipal $Member)
+                        IsGuest           = (Test-CIPPSharePointGuestUser -User $Member)
                         PermissionLevel   = $Binding.Name
                         RoleDefinitionId  = [string]$Binding.Id
                         # RoleTypeKind 1 is Limited Access: created and cleaned up by SharePoint itself.
@@ -93,7 +89,7 @@ function Invoke-ListSitePermissions {
         $ErrorMessage = Get-CippException -Exception $_
         $Body = "Failed to list permissions: $($ErrorMessage.NormalizedError)"
         Write-LogMessage -Headers $Request.Headers -API $APIName -tenant $TenantFilter -message $Body -sev Error -LogData $ErrorMessage
-        $StatusCode = [HttpStatusCode]::BadRequest
+        $StatusCode = Get-CippErrorStatusCode -ErrorRecord $_
     }
 
     return ([HttpResponseContext]@{

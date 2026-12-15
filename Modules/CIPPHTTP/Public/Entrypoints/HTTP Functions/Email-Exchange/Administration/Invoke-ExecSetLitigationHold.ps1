@@ -10,7 +10,6 @@ function Invoke-ExecSetLitigationHold {
 
     $APIName = $Request.Params.CIPPEndpoint
     $Headers = $Request.Headers
-    Write-LogMessage -Headers $Headers -API $APIName -tenant $TenantFilter -message 'Accessed this API' -Sev 'Debug'
 
     # Interact with the query or body of the request
     $TenantFilter = $Request.Body.tenantFilter
@@ -41,12 +40,12 @@ function Invoke-ExecSetLitigationHold {
         if ($Days -ne 0 -and $LitHoldState -eq $true) {
             $Results += " for $Days days"
         }
-        Write-LogMessage -API $APIName -tenant $TenantFilter -message $Results -sev Info
+        Write-LogMessage -headers $Headers -API $APIName -tenant $TenantFilter -message $Results -sev Info
         $StatusCode = [HttpStatusCode]::OK
     } catch {
         $ErrorMessage = Get-CippException -Exception $_
         $Results = "Could not set litigation hold for $UserPrincipalName with Id $Identity to $LitHoldState. Error: $($ErrorMessage.NormalizedError)"
-        Write-LogMessage -API $APIName -tenant $TenantFilter -message $Results -sev Error -LogData $ErrorMessage
+        Write-LogMessage -headers $Headers -API $APIName -tenant $TenantFilter -message $Results -sev Error -LogData $ErrorMessage
         $StatusCode = [HttpStatusCode]::InternalServerError
     }
 

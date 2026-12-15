@@ -65,10 +65,11 @@ function Push-CIPPStandardsApplyBatch {
         # Start orchestrator to apply standards
         $InputObject = [PSCustomObject]@{
             OrchestratorName = $OrchestratorName
+            AllowCollision   = $false
             Batch            = @($AllStandards)
             SkipLog          = $true
         }
-        Write-Host "Standards InputObject: $($InputObject | ConvertTo-Json -Depth 25 -Compress)"
+        Write-Information "Standards InputObject: $($InputObject | ConvertTo-Json -Depth 25 -Compress)"
         $InstanceId = Start-CIPPOrchestrator -InputObject $InputObject
         Write-Information "Started standards apply orchestrator with ID = '$InstanceId'"
     } catch {

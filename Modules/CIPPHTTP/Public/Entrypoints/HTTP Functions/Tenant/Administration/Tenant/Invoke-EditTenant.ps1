@@ -18,7 +18,6 @@ function Invoke-EditTenant {
     $tenantGroups = $Request.Body.tenantGroups
 
     $PropertiesTable = Get-CippTable -TableName 'TenantProperties'
-    $Existing = Get-CIPPAzDataTableEntity @PropertiesTable -Filter "PartitionKey eq '$customerId'"
     $Tenant = Get-Tenants -TenantFilter $customerId
     # AnyTenant: Get-Tenants is narrowed to the caller's allowed tenants; no match means
     # unknown or out-of-scope, either way nothing may be written
@@ -29,13 +28,69 @@ function Invoke-EditTenant {
             })
     }
     $TenantTable = Get-CippTable -TableName 'Tenants'
+    $Existing = Get-CIPPAzDataTableEntity @PropertiesTable -Filter "PartitionKey eq '$(ConvertTo-CIPPODataFilterValue -Value $customerId)'"
     $GroupMembersTable = Get-CippTable -TableName 'TenantGroupMembers'
+    $GroupTable = Get-CippTable -TableName 'TenantGroups'
+    # Table-service comparisons skip entities missing the property, so a server-side
+    # "GroupType ne 'dynamic'" drops static groups created before GroupType existed and
+    # they can never be added or removed here - treat a missing GroupType as static instead
+    $AllGroups = Get-CIPPAzDataTableEntity @GroupTable -Filter "PartitionKey eq 'TenantGroup'"
+    $StaticGroups = $AllGroups | Where-Object { $_.GroupType -ne 'dynamic' }
+    $StaticGroupIds = $StaticGroups.RowKey
+    $CurrentGroupMemberships = Get-CIPPAzDataTableEntity @GroupMembersTable -Filter "PartitionKey eq 'Member' and customerId eq '$(ConvertTo-CIPPODataFilterValue -Value $customerId)'"
+    $GroupsToAdd = @()
+    $MembershipsToRemove = @()
+    if ($null -ne $tenantGroups) {
+        $RequestedGroupIds = @($tenantGroups.groupId)
+        $CurrentGroupIds = @($CurrentGroupMemberships.GroupId)
+        $RoleScopeLookupFailed = $false
+        try {
+            $RoleScopeGroupIds = @(Get-CippRoleScopeGroupId)
+        } catch {
+            $RoleScopeLookupFailed = $true
+            $RoleScopeGroupIds = @()
+        }
+        # A membership the caller was never shown is not removed by leaving it out. ListTenantDetails shows the
+        # groups in the caller's scope, plus every static group no custom role is scoped to.
+        $VisibleGroupIds = @((Get-TenantGroups -TenantFilter $customerId -SkipCache).Id)
+        $GroupsToAdd = @(foreach ($Group in $StaticGroups) {
+                if ($Group.RowKey -and $RequestedGroupIds -contains $Group.RowKey -and $CurrentGroupIds -notcontains $Group.RowKey) { $Group }
+            })
+        $MembershipsToRemove = @(foreach ($Membership in $CurrentGroupMemberships) {
+                if ($StaticGroupIds -contains $Membership.GroupId -and $RequestedGroupIds -notcontains $Membership.GroupId -and ($VisibleGroupIds -contains $Membership.GroupId -or (-not $RoleScopeLookupFailed -and $RoleScopeGroupIds -notcontains $Membership.GroupId))) { $Membership }
+            })
+        $ChangedGroupIds = @(foreach ($Group in $GroupsToAdd) { $Group.RowKey }; foreach ($Membership in $MembershipsToRemove) { $Membership.GroupId })
+        if ($ChangedGroupIds.Count -gt 0) {
+            try {
+                Assert-CippTenantAccess -Request $Request -TenantFilter @($Tenant.defaultDomainName)
+            } catch {
+                return ([HttpResponseContext]@{ StatusCode = [HttpStatusCode]::Forbidden; Body = @{ Results = $_.Exception.Message } })
+            }
+            # A group that scopes a custom role decides who reaches its tenants, so it also needs access to the group itself
+            $LockedGroups = @(foreach ($Group in $StaticGroups) {
+                    if ($ChangedGroupIds -contains $Group.RowKey -and ($RoleScopeLookupFailed -or $RoleScopeGroupIds -contains $Group.RowKey)) { $Group }
+                })
+            if ($LockedGroups.Count -gt 0) {
+                try {
+                    Assert-CippTenantAccess -Request $Request -TenantFilter @(foreach ($Group in $LockedGroups) { [PSCustomObject]@{ type = 'Group'; value = $Group.RowKey; label = $Group.Name } })
+                } catch {
+                    $LockedNames = "'$(@($LockedGroups.Name) -join "', '")'"
+                    $Reason = if ($RoleScopeLookupFailed) {
+                        "CIPP could not check whether a custom role uses these tenant groups: $LockedNames. Nothing was saved. Try again, or ask a CIPP administrator to make this change."
+                    } else {
+                        "Nothing was saved. These tenant groups are used to scope a custom role, so adding or removing a tenant changes who can access it: $LockedNames. Ask a CIPP administrator to make this change, or leave those groups as they are and save again."
+                    }
+                    return ([HttpResponseContext]@{ StatusCode = [HttpStatusCode]::Forbidden; Body = @{ Results = $Reason } })
+                }
+            }
+        }
+    }
 
     try {
         $AliasEntity = $Existing | Where-Object { $_.RowKey -eq 'Alias' }
         if (!$tenantAlias) {
             if ($AliasEntity) {
-                Write-Host 'Removing alias'
+                Write-Information 'Removing alias'
                 Remove-CIPPAzDataTableEntity @PropertiesTable -Entity $AliasEntity
                 $null = Get-Tenants -TenantFilter $customerId -TriggerRefresh
                 Write-LogMessage -headers $Headers -API $APIName -tenant $Tenant.defaultDomainName -TenantId $Tenant.customerId -message "Removed tenant alias for $($Tenant.defaultDomainName)" -Sev 'Info'
@@ -47,50 +102,28 @@ function Invoke-EditTenant {
                 Value        = $tenantAlias
             }
             $null = Add-CIPPAzDataTableEntity @PropertiesTable -Entity $aliasEntity -Force
-            Write-Host "Setting alias to $tenantAlias"
-            $Tenant | Add-Member -NotePropertyName 'originalDisplayName' -NotePropertyValue $tenant.displayName -Force
-            $Tenant.displayName = $tenantAlias
-            $null = Add-CIPPAzDataTableEntity @TenantTable -Entity $Tenant -Force
+            Write-Information "Setting alias to $tenantAlias"
+            $null = Add-CIPPAzDataTableEntity @TenantTable -Entity @{ PartitionKey = $Tenant.PartitionKey; RowKey = $Tenant.RowKey; displayName = $tenantAlias } -OperationType UpsertMerge
             Write-LogMessage -headers $Headers -API $APIName -tenant $Tenant.defaultDomainName -TenantId $Tenant.customerId -message "Set tenant alias to '$tenantAlias'" -Sev 'Info'
         }
 
-        # Update tenant groups
-        $GroupTable = Get-CippTable -TableName 'TenantGroups'
-        # Table-service comparisons skip entities missing the property, so a server-side
-        # "GroupType ne 'dynamic'" drops static groups created before GroupType existed and
-        # they can never be added or removed here - treat a missing GroupType as static instead
-        $AllGroups = Get-CIPPAzDataTableEntity @GroupTable -Filter "PartitionKey eq 'TenantGroup'"
-        $StaticGroups = $AllGroups | Where-Object { $_.GroupType -ne 'dynamic' }
-        $StaticGroupIds = $StaticGroups.RowKey
-        $CurrentGroupMemberships = Get-CIPPAzDataTableEntity @GroupMembersTable -Filter "customerId eq '$customerId'"
-        foreach ($Group in $tenantGroups) {
-            # Only allow adding to static groups; dynamic group membership is managed by the orchestrator
-            if ($StaticGroupIds -notcontains $Group.groupId) { continue }
-            $GroupEntity = $CurrentGroupMemberships | Where-Object { $_.GroupId -eq $Group.groupId }
-            if (!$GroupEntity) {
-                $GroupEntity = @{
-                    PartitionKey = 'Member'
-                    RowKey       = '{0}-{1}' -f $Group.groupId, $customerId
-                    GroupId      = $Group.groupId
-                    customerId   = $customerId
-                }
-                Add-CIPPAzDataTableEntity @GroupMembersTable -Entity $GroupEntity -Force
-                Write-LogMessage -headers $Headers -API $APINAME -tenant $Tenant.defaultDomainName -TenantId $Tenant.customerId -message "Added tenant to group '$($Group.groupName)'" -Sev 'Info'
+        foreach ($Group in $GroupsToAdd) {
+            $GroupEntity = @{
+                PartitionKey = 'Member'
+                RowKey       = '{0}-{1}' -f $Group.RowKey, $customerId
+                GroupId      = $Group.RowKey
+                customerId   = $customerId
             }
+            Add-CIPPAzDataTableEntity @GroupMembersTable -Entity $GroupEntity -Force
+            Write-LogMessage -headers $Headers -API $APINAME -tenant $Tenant.defaultDomainName -TenantId $Tenant.customerId -message "Added tenant to group '$($Group.Name)'" -Sev 'Info'
         }
 
-        # Remove any static groups that are no longer selected (dynamic groups are managed by the orchestrator)
-        # An empty selection clears static memberships; an omitted or null field leaves them unchanged.
-        if ($null -ne $tenantGroups) {
-            foreach ($Group in $CurrentGroupMemberships) {
-                if ($StaticGroupIds -contains $Group.GroupId -and $tenantGroups.GroupId -notcontains $Group.GroupId) {
-                    $GroupName = ($StaticGroups | Where-Object { $_.RowKey -eq $Group.GroupId }).Name
-                    Remove-CIPPAzDataTableEntity @GroupMembersTable -Entity $Group
-                    Write-LogMessage -headers $Headers -API $APINAME -tenant $Tenant.defaultDomainName -TenantId $Tenant.customerId -message "Removed tenant from group '$GroupName'" -Sev 'Info'
-                }
-            }
+        foreach ($Membership in $MembershipsToRemove) {
+            $GroupName = ($StaticGroups | Where-Object { $_.RowKey -eq $Membership.GroupId }).Name
+            Remove-CIPPAzDataTableEntity @GroupMembersTable -Entity $Membership
+            Write-LogMessage -headers $Headers -API $APINAME -tenant $Tenant.defaultDomainName -TenantId $Tenant.customerId -message "Removed tenant from group '$GroupName'" -Sev 'Info'
         }
-        $DomainBasedEntries = Get-CIPPAzDataTableEntity @GroupMembersTable -Filter "customerId eq '$($Tenant.defaultDomainName)'"
+        $DomainBasedEntries = Get-CIPPAzDataTableEntity @GroupMembersTable -Filter "PartitionKey eq 'Member' and customerId eq '$($Tenant.defaultDomainName)'"
         if ($DomainBasedEntries) {
             foreach ($Entry in $DomainBasedEntries) {
                 try {
@@ -104,7 +137,7 @@ function Invoke-EditTenant {
                     Add-CIPPAzDataTableEntity @GroupMembersTable -Entity $NewEntry -Force
                     Remove-CIPPAzDataTableEntity @GroupMembersTable -Entity $Entry
                 } catch {
-                    Write-Host "Error migrating entry: $($_.Exception.Message)"
+                    Write-Information "Error migrating entry: $($_.Exception.Message)"
                 }
             }
         }

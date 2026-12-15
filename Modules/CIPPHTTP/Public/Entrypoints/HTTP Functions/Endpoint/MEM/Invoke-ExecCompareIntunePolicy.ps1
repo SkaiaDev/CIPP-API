@@ -28,24 +28,27 @@ function Invoke-ExecCompareIntunePolicy {
         'ManagedAppPolicies'           = 'AppProtection'
     }
 
+    $Body = $Request.Body
+    $SourceA = $Body.sourceA
+    $SourceB = $Body.sourceB
+
+    if (-not $SourceA -or -not $SourceB) {
+        return ([HttpResponseContext]@{
+                StatusCode = [HttpStatusCode]::BadRequest
+                Body       = ConvertTo-Json -InputObject @{ Results = 'Failed to compare policies: Both sourceA and sourceB are required' }
+            })
+    }
+
     try {
-        $Body = $Request.Body
-        $SourceA = $Body.sourceA
-        $SourceB = $Body.sourceB
+        Assert-CippTenantAccess -Request $Request -TenantFilter @(@($SourceA.tenantFilter, $SourceB.tenantFilter) | Where-Object { $_ })
+    } catch {
+        return ([HttpResponseContext]@{ StatusCode = [HttpStatusCode]::Forbidden; Body = @{ Results = $_.Exception.Message } })
+    }
 
-        if (-not $SourceA -or -not $SourceB) {
-            throw 'Both sourceA and sourceB are required'
-        }
+    # Set by a resolver right before it throws for bad input or a missing source; anything else is 500.
+    $FailureStatus = @{ Code = [HttpStatusCode]::InternalServerError }
 
-        # AnyTenant: source tenants must be in the caller's scope; Get-Tenants is narrowed
-        $AllowedTenants = Test-CIPPAccess -Request $Request -TenantList
-        if ($AllowedTenants -notcontains 'AllTenants') {
-            foreach ($SourceTenant in @($SourceA.tenantFilter, $SourceB.tenantFilter)) {
-                if ($SourceTenant -and -not (Get-Tenants -TenantFilter $SourceTenant)) {
-                    throw 'Access to this tenant is not allowed'
-                }
-            }
-        }
+    try {
 
         # Load a stored Intune template. When a tenant is supplied the template is put through the
         # same preparation the IntuneTemplate standard uses - nesting repair, reusable settings sync
@@ -60,83 +63,21 @@ function Invoke-ExecCompareIntunePolicy {
                 # that no longer exists by the label the standard still carries for it.
                 [string]$StandardsTemplateId,
                 # Set when the caller only needs the template's identity and type in order to find
-                # the tenant's own copy. Skips the reusable settings sync, which writes to the
-                # tenant and is the other source's job to run.
+                # the tenant's own copy. Skips the reusable settings lookup, which is the other
+                # source's job to run.
                 [switch]$SkipReusableSync
             )
 
-            $Table = Get-CippTable -tablename 'templates'
-            # The picker surfaces the GUID column while the engine keys on RowKey. CIPP writes both
-            # to the same value, but a template re-synced by an older release can carry a JSON GUID
-            # that differs from its RowKey - accept either rather than calling a present template missing.
-            $SafeGuid = ConvertTo-CIPPODataFilterValue -Value $TemplateGuid -Type String
-            $TemplateEntity = Get-CIPPAzDataTableEntity @Table -Filter "PartitionKey eq 'IntuneTemplate' and (RowKey eq '$SafeGuid' or GUID eq '$SafeGuid')" | Select-Object -First 1
-
-            if (-not $TemplateEntity) {
+            $Template = Get-CIPPIntuneTemplateForTenant -TemplateGuid $TemplateGuid -TenantFilter $TenantFilter -Label $Label -SkipReusableSync:$SkipReusableSync
+            if (-not $Template) {
                 # A bare id sends people searching the template table for a row that is gone. Name
                 # it by the label the standards template still holds, and say where to fix it.
                 $StandardEntry = Get-StandardEntry -StandardsTemplateId $StandardsTemplateId -TemplateGuid $TemplateGuid
                 $KnownAs = if ($StandardEntry.TemplateList.label) { "'$($StandardEntry.TemplateList.label)' " } else { '' }
+                $FailureStatus.Code = [HttpStatusCode]::NotFound
                 throw "$Label : Intune template $KnownAs($TemplateGuid) no longer exists in the template library. Remove it from the standards or drift template, or select the template again."
             }
-
-            $JSONData = $TemplateEntity.JSON | ConvertFrom-Json -Depth 100
-            $JSONData = Repair-CIPPIntuneTemplateNesting -Template $JSONData -Table $Table
-            $RawJSON = $JSONData.RAWJson
-
-            if ($TenantFilter) {
-                if (-not $SkipReusableSync) {
-                    try {
-                        $ReusableSync = Sync-CIPPReusablePolicySettings -TemplateInfo $JSONData -Tenant $TenantFilter -ErrorAction Stop
-                        if ($ReusableSync.RawJSON) {
-                            $RawJSON = $ReusableSync.RawJSON
-                        }
-                    } catch {
-                        Write-Warning "$Label : Failed to sync reusable policy settings - $($_.Exception.Message)"
-                    }
-                }
-                $RawJSON = Get-CIPPTextReplacement -Text $RawJSON -TenantFilter $TenantFilter -EscapeForJson
-            }
-
-            $TemplateType = Get-CIPPIntuneTemplateType -Type $JSONData.Type -RawJson $RawJSON
-            $Object = $RawJSON | ConvertFrom-Json -Depth 100
-
-            if ($TenantFilter -and $TemplateType) {
-                # The same preparation the IntuneTemplate standard applies, so both agree on what
-                # the baseline is: identity comes from the template's columns for the types
-                # deployment writes them onto, and a Catalog policy loses the settings this tenant
-                # cannot hold, because deployment drops those before sending it.
-                $Object = Merge-CIPPIntuneTemplateIdentity -Policy $Object -TemplateType $TemplateType -DisplayName $JSONData.Displayname -Description $JSONData.Description
-                if ($TemplateType -eq 'Catalog') {
-                    try {
-                        $Object = Select-CIPPIntuneAvailableSetting -Policy $Object -TenantFilter $TenantFilter
-                    } catch {
-                        Write-Warning "$Label : Could not resolve available settings, comparing against the full template - $($_.Exception.Message)"
-                    }
-                }
-                if ($TemplateType -eq 'Admin') {
-                    # Imported ADMX settings bind to per-tenant definition ids; compare against the
-                    # binds deployment would write to this tenant.
-                    try {
-                        $Object = Resolve-CIPPIntuneAdminTemplateBinding -RawJSON (ConvertTo-Json -InputObject $Object -Depth 100 -Compress) -TenantFilter $TenantFilter -DisplayName $JSONData.Displayname | ConvertFrom-Json -Depth 100
-                    } catch {
-                        Write-Warning "$Label : Could not resolve the administrative template settings in this tenant, comparing against the stored template - $($_.Exception.Message)"
-                    }
-                }
-            }
-
-            return @{
-                Object       = $Object
-                TemplateType = $TemplateType
-                DisplayName  = $JSONData.Displayname
-                # The name this template's policy is deployed under, which is not always the
-                # Displayname - Catalog and the update profiles are named from their payload.
-                PolicyName   = if ($TemplateType) {
-                    Get-CIPPIntunePolicyName -TemplateType $TemplateType -RawJSON $RawJSON -DisplayName $JSONData.Displayname
-                } else {
-                    $JSONData.Displayname
-                }
-            }
+            return $Template
         }
 
         # A standard can be configured to replace a similarly named policy on deployment rather than
@@ -187,6 +128,7 @@ function Invoke-ExecCompareIntunePolicy {
 
             if ($Source.type -eq 'template') {
                 if (-not $Source.templateGuid) {
+                    $FailureStatus.Code = [HttpStatusCode]::BadRequest
                     throw "$Label : templateGuid is required for template sources"
                 }
 
@@ -207,12 +149,13 @@ function Invoke-ExecCompareIntunePolicy {
                 # but not which policy in the tenant it landed on. Matches the standard's own lookup:
                 # by the template's display name and type.
                 if (-not $Source.templateGuid -or -not $Source.tenantFilter) {
+                    $FailureStatus.Code = [HttpStatusCode]::BadRequest
                     throw "$Label : templateGuid and tenantFilter are required for tenantPolicyByTemplate sources"
                 }
 
                 # Resolved for the tenant, because the name a policy is deployed under can depend on
-                # tenant variables in the payload. The reusable settings sync is skipped - it writes
-                # to the tenant, and the baseline source already runs it.
+                # tenant variables in the payload. The reusable settings lookup is skipped - the
+                # baseline source already runs it.
                 $Template = Get-ComparisonTemplate -TemplateGuid $Source.templateGuid -TenantFilter $Source.tenantFilter -SkipReusableSync -Label $Label -StandardsTemplateId $Source.standardsTemplateId
 
                 if (-not $Template.TemplateType) {
@@ -309,17 +252,20 @@ function Invoke-ExecCompareIntunePolicy {
 
             } elseif ($Source.type -eq 'tenantPolicy') {
                 if (-not $Source.tenantFilter -or -not $Source.policyId -or -not $Source.urlName) {
+                    $FailureStatus.Code = [HttpStatusCode]::BadRequest
                     throw "$Label : tenantFilter, policyId, and urlName are required for tenant policy sources"
                 }
 
                 $TemplateType = $URLNameToTemplateType[$Source.urlName]
                 if (-not $TemplateType) {
+                    $FailureStatus.Code = [HttpStatusCode]::BadRequest
                     throw "$Label : Unknown policy type '$($Source.urlName)'"
                 }
 
                 $Policy = Get-CIPPIntunePolicy -TemplateType $TemplateType -PolicyID $Source.policyId -tenantFilter $Source.tenantFilter -Headers $Headers -APINAME $APIName
 
                 if (-not $Policy) {
+                    $FailureStatus.Code = [HttpStatusCode]::NotFound
                     throw "$Label : Policy '$($Source.policyId)' not found in tenant '$($Source.tenantFilter)'"
                 }
 
@@ -335,11 +281,18 @@ function Invoke-ExecCompareIntunePolicy {
 
             } elseif ($Source.type -eq 'communityRepo') {
                 if (-not $Source.fullName -or -not $Source.branch -or -not $Source.path) {
+                    $FailureStatus.Code = [HttpStatusCode]::BadRequest
                     throw "$Label : fullName, branch, and path are required for community repo sources"
                 }
 
-                $FileContent = Get-GitHubFileContents -FullName $Source.fullName -Path $Source.path -Branch $Source.branch
+                if (-not (Test-CIPPCommunityRepo -FullName $Source.fullName)) {
+                    $FailureStatus.Code = [HttpStatusCode]::NotFound
+                    throw "$Label : Repository '$($Source.fullName)' is not in the community repositories list"
+                }
+
+                $FileContent = try { Get-GitHubFileContents -FullName $Source.fullName -Path $Source.path -Branch $Source.branch } catch { $FailureStatus.Code = Get-CippErrorStatusCode -ErrorRecord $_; throw }
                 if (-not $FileContent -or -not $FileContent.content) {
+                    $FailureStatus.Code = [HttpStatusCode]::NotFound
                     throw "$Label : Could not retrieve file '$($Source.path)' from '$($Source.fullName)' branch '$($Source.branch)'"
                 }
 
@@ -384,6 +337,7 @@ function Invoke-ExecCompareIntunePolicy {
                 }
 
             } else {
+                $FailureStatus.Code = [HttpStatusCode]::BadRequest
                 throw "$Label : Invalid source type '$($Source.type)'. Must be 'template', 'tenantPolicy', 'tenantPolicyByTemplate', or 'communityRepo'"
             }
         }
@@ -460,7 +414,7 @@ function Invoke-ExecCompareIntunePolicy {
         $ErrorMessage = Get-CippException -Exception $_
         Write-LogMessage -headers $Headers -API $APIName -message "Failed to compare Intune policies: $($ErrorMessage.NormalizedError)" -Sev 'Error' -LogData $ErrorMessage
         return ([HttpResponseContext]@{
-                StatusCode = [HttpStatusCode]::BadRequest
+                StatusCode = $FailureStatus.Code
                 Body       = ConvertTo-Json -Depth 100 -InputObject @{
                     Results = "Failed to compare policies: $($ErrorMessage.NormalizedError)"
                 }

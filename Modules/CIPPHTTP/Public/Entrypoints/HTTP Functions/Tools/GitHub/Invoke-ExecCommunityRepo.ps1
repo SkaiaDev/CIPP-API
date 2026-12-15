@@ -18,9 +18,9 @@ function Invoke-ExecCommunityRepo {
     $Action = $Request.Body.Action
     $Id = $Request.Body.Id
     if ($Request.Body.Id) {
-        $Filter = "PartitionKey eq 'CommunityRepos' and RowKey eq '$($Id)'"
+        $Filter = "PartitionKey eq 'CommunityRepos' and RowKey eq '$(ConvertTo-CIPPODataFilterValue -Value $Id)'"
     } elseif ($Request.Body.FullName) {
-        $Filter = "PartitionKey eq 'CommunityRepos' and FullName eq '$($Request.Body.FullName)'"
+        $Filter = "PartitionKey eq 'CommunityRepos' and FullName eq '$(ConvertTo-CIPPODataFilterValue -Value $Request.Body.FullName)'"
     } else {
         $Results = @(
             @{
@@ -33,7 +33,7 @@ function Invoke-ExecCommunityRepo {
         }
 
         return ([HttpResponseContext]@{
-                StatusCode = [HttpStatusCode]::OK
+                StatusCode = [HttpStatusCode]::BadRequest
                 Body       = $Body
             })
         return
@@ -42,13 +42,22 @@ function Invoke-ExecCommunityRepo {
     $Table = Get-CIPPTable -TableName CommunityRepos
     $RepoEntity = Get-CIPPAzDataTableEntity @Table -Filter $Filter
 
+    $StatusCode = [HttpStatusCode]::OK
     switch ($Action) {
         'Add' {
             try {
                 if ($Id) {
+                    if ("$Id" -cnotmatch '^[0-9]+\z') { throw [System.ArgumentException]::new("'$Id' is not a GitHub repository id.") }
                     $Repo = Invoke-GitHubApiRequest -Path "repositories/$($Id)"
                 } else {
+                    if (-not (Test-CIPPRepoSource -Source $Request.Body.FullName)) { throw [System.ArgumentException]::new("'$($Request.Body.FullName)' is not a GitHub repository (owner/repo).") }
                     $Repo = Invoke-GitHubApiRequest -Path "repos/$($Request.Body.FullName)"
+                }
+                # The anonymous fallback answers a 404 with a null result instead of throwing;
+                # writing that would create a row with an empty RowKey and no name.
+                if (-not $Repo.id) {
+                    $FailCode = [HttpStatusCode]::NotFound
+                    throw "Repository '$($Request.Body.FullName ?? $Id)' was not found on GitHub. Check the owner/repo spelling; a private repository needs the GitHub integration configured with access to it."
                 }
                 $RepoEntity = @{
                     PartitionKey  = 'CommunityRepos'
@@ -74,6 +83,7 @@ function Invoke-ExecCommunityRepo {
                     state      = 'success'
                 }
             } catch {
+                $StatusCode = $FailCode ?? (Get-CippErrorStatusCode -ErrorRecord $_)
                 $Results = @{
                     resultText = "Unable to add repository: $($_.Exception.Message)"
                     state      = 'error'
@@ -82,6 +92,7 @@ function Invoke-ExecCommunityRepo {
         }
         'SetTemplateTypes' {
             if (!$RepoEntity) {
+                $StatusCode = [HttpStatusCode]::NotFound
                 $Results = @{
                     resultText = "Repository $($Id) not found"
                     state      = 'error'
@@ -99,7 +110,9 @@ function Invoke-ExecCommunityRepo {
         }
         'Update' {
             if ($RepoEntity) {
+                if ("$Id" -cnotmatch '^[0-9]+\z') { throw [System.ArgumentException]::new("'$Id' is not a GitHub repository id.") }
                 $Repo = Invoke-GitHubApiRequest -Path "repositories/$($Id)"
+                if (-not $Repo.id) { throw "Repository $($Id) was not found on GitHub." }
                 $Update = @{
                     PartitionKey  = 'CommunityRepos'
                     RowKey        = [string]$Repo.id
@@ -122,6 +135,7 @@ function Invoke-ExecCommunityRepo {
                     state      = 'success'
                 }
             } else {
+                $StatusCode = [HttpStatusCode]::NotFound
                 $Results = @{
                     resultText = "Repository $($Repo.name) not found"
                     state      = 'error'
@@ -140,7 +154,12 @@ function Invoke-ExecCommunityRepo {
         }
         'UploadTemplate' {
             $Branch = $RepoEntity.UploadBranch ?? $RepoEntity.DefaultBranch
-            $Results = Push-CIPPTemplateToRepo -GUID $Request.Body.GUID -FullName $Request.Body.FullName -Message $Request.Body.Message -Branch $Branch
+            try {
+                $Results = Push-CIPPTemplateToRepo -GUID $Request.Body.GUID -FullName $Request.Body.FullName -Message $Request.Body.Message -Branch $Branch
+            } catch {
+                $StatusCode = Get-CippErrorStatusCode -ErrorRecord $_
+                $Results = @{ resultText = $_.Exception.Message; state = 'error' }
+            }
         }
         'UploadBaseline' {
             # A baseline is not a templates-table row: Export-CIPPBaselineTemplate
@@ -149,10 +168,16 @@ function Invoke-ExecCommunityRepo {
             # their current members). Related templates are separate files, exactly the
             # shape UploadTemplate writes, so they import through the untouched path.
             $Branch = $RepoEntity.UploadBranch ?? $RepoEntity.DefaultBranch
-            $Results = Push-CIPPBaselineToRepo -GUID $Request.Body.GUID -FullName $Request.Body.FullName -Message $Request.Body.Message -Branch $Branch
+            try {
+                $Results = Push-CIPPBaselineToRepo -GUID $Request.Body.GUID -FullName $Request.Body.FullName -Message $Request.Body.Message -Branch $Branch
+            } catch {
+                $StatusCode = Get-CippErrorStatusCode -ErrorRecord $_
+                $Results = @{ resultText = $_.Exception.Message; state = 'error' }
+            }
         }
         'SetBranch' {
             if (!$RepoEntity) {
+                $StatusCode = [HttpStatusCode]::NotFound
                 $Results = @{
                     resultText = "Repository $($Id) not found"
                     state      = 'error'
@@ -198,7 +223,7 @@ function Invoke-ExecCommunityRepo {
 
                         $MigrationTable = $Files | Where-Object { $_.name -eq 'MigrationTable' } | Select-Object -Last 1
                         if ($MigrationTable) {
-                            Write-Host "Found a migration table, getting contents for $FullName"
+                            Write-Information "Found a migration table, getting contents for $FullName"
                             $MigrationTable = (Get-GitHubFileContents -FullName $FullName -Branch $Branch -Path $MigrationTable.path).content | ConvertFrom-Json
                         }
 
@@ -207,14 +232,29 @@ function Invoke-ExecCommunityRepo {
                             (Get-GitHubFileContents -FullName $FullName -Branch $Branch -Path $Location.path).content | ConvertFrom-Json
                         }
                     }
-                    $ImportResult = Import-CommunityTemplate -Template $Content -SHA $Template.sha -MigrationTable $MigrationTable -LocationData $LocationData -Source $FullName -Path $Path -Force:$Force
+                    # A template pushed with the templates it links carries their repo paths: bring them first, keeping their GUIDs
+                    $LinkedImported = 0
+                    $LinkedFailures = [System.Collections.Generic.List[string]]::new()
+                    $LinkedManifest = $Content.LinkedTemplates
+                    if ($LinkedManifest -is [string]) { $LinkedManifest = $LinkedManifest | ConvertFrom-Json }
+                    foreach ($Linked in @($LinkedManifest).Where({ $_.path })) {
+                        try {
+                            $LinkedFile = Get-GitHubFileContents -FullName $FullName -Path $Linked.path -Branch $Branch
+                            $null = Import-CommunityTemplate -Template ($LinkedFile.content | ConvertFrom-Json) -SHA $LinkedFile.sha -Source $FullName -Path $Linked.path -Force:$Force -ManualImport
+                            $LinkedImported++
+                        } catch {
+                            $LinkedFailures.Add("$($Linked.path): $($_.Exception.Message)")
+                        }
+                    }
+                    $ImportResult = Import-CommunityTemplate -Template $Content -SHA $Template.sha -MigrationTable $MigrationTable -LocationData $LocationData -Source $FullName -Path $Path -Force:$Force -ManualImport
 
                     $Results = @{
-                        resultText = $ImportResult ?? 'Template imported'
-                        state      = 'success'
+                        resultText = "$($ImportResult ?? 'Template imported')$(if ($LinkedImported) { " Imported $LinkedImported linked template(s)." })$(if ($LinkedFailures.Count) { " Linked templates that could not be imported: $($LinkedFailures -join '; ')" })"
+                        state      = $LinkedFailures.Count ? 'warning' : 'success'
                     }
                 }
             } catch {
+                $StatusCode = Get-CippErrorStatusCode -ErrorRecord $_
                 $Results = @{
                     resultText = "Error importing template: $($_.Exception.Message)"
                     state      = 'error'
@@ -224,7 +264,7 @@ function Invoke-ExecCommunityRepo {
         'UploadScript' {
             $ScriptGuid = $Request.Body.GUID
             $ScriptTable = Get-CippTable -tablename 'CustomPowershellScripts'
-            $ScriptFilter = "PartitionKey eq 'CustomScript' and ScriptGuid eq '$($ScriptGuid)'"
+            $ScriptFilter = "PartitionKey eq 'CustomScript' and ScriptGuid eq '$(ConvertTo-CIPPODataFilterValue -Value $ScriptGuid)'"
             $ScriptVersions = @(Get-CIPPAzDataTableEntity @ScriptTable -Filter $ScriptFilter)
             $Branch = $RepoEntity.UploadBranch ?? $RepoEntity.DefaultBranch
 
@@ -254,6 +294,7 @@ function Invoke-ExecCommunityRepo {
                     state      = 'success'
                 }
             } else {
+                $StatusCode = [HttpStatusCode]::NotFound
                 $Results = @{
                     resultText = "Custom test '$($ScriptGuid)' not found"
                     state      = 'error'
@@ -269,10 +310,11 @@ function Invoke-ExecCommunityRepo {
                 $ScriptData = $FileContent.content | ConvertFrom-Json
 
                 if (-not $ScriptData.ScriptName -or -not $ScriptData.ScriptContent) {
+                    $FailCode = [HttpStatusCode]::BadRequest
                     throw 'Invalid custom test file: ScriptName and ScriptContent are required'
                 }
 
-                Test-CustomScriptSecurity -ScriptContent $ScriptData.ScriptContent
+                try { Test-CustomScriptSecurity -ScriptContent $ScriptData.ScriptContent } catch { $FailCode = [HttpStatusCode]::BadRequest; throw }
 
                 $ScriptTable = Get-CippTable -tablename 'CustomPowershellScripts'
                 $ScriptGuid = (New-Guid).ToString()
@@ -309,6 +351,7 @@ function Invoke-ExecCommunityRepo {
                     state      = 'success'
                 }
             } catch {
+                $StatusCode = $FailCode ?? (Get-CippErrorStatusCode -ErrorRecord $_)
                 $Results = @{
                     resultText = "Error importing custom test: $($_.Exception.Message)"
                     state      = 'error'
@@ -316,6 +359,7 @@ function Invoke-ExecCommunityRepo {
             }
         }
         default {
+            $StatusCode = [HttpStatusCode]::BadRequest
             $Results = @{
                 resultText = "Action $Action not supported"
                 state      = 'error'
@@ -327,6 +371,7 @@ function Invoke-ExecCommunityRepo {
         if ($Results.state -eq 'success') {
             Write-LogMessage -headers $Headers -API $APIName -tenant 'Global' -message $Results.resultText -Sev 'Info'
         } elseif ($Results.state -eq 'error') {
+            if ($StatusCode -eq [HttpStatusCode]::OK) { $StatusCode = [HttpStatusCode]::InternalServerError }
             Write-LogMessage -headers $Headers -API $APIName -tenant 'Global' -message $Results.resultText -Sev 'Error'
         }
     }
@@ -336,7 +381,7 @@ function Invoke-ExecCommunityRepo {
     }
 
     return ([HttpResponseContext]@{
-            StatusCode = [HttpStatusCode]::OK
+            StatusCode = $StatusCode
             Body       = $Body
         })
 }

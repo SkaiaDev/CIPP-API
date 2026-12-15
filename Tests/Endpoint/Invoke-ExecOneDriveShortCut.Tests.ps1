@@ -5,8 +5,9 @@ BeforeAll {
     if (-not ([System.Management.Automation.PSTypeName]'HttpStatusCode').Type) {
         $TypeAccelerators::Add('HttpStatusCode', [System.Net.HttpStatusCode])
     }
-    function New-CIPPOneDriveShortCut { param($Username, $UserId, $URL, $TenantFilter, $APIName, $Headers, $Destination) }
+    function New-CIPPOneDriveShortCut { param($Username, $UserId, $URL, $TenantFilter, $APIName, $Headers, $Destination, $ShortcutName) }
     . (Get-ChildItem -Path (Join-Path $RepoRoot 'Modules') -Recurse -Filter 'Invoke-ExecOneDriveShortCut.ps1' | Select-Object -First 1).FullName
+    . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/Get-CippBulkStatusCode.ps1')
 
     function New-Request {
         param($Body)
@@ -43,7 +44,7 @@ Describe 'Invoke-ExecOneDriveShortCut' {
         $Body = @((New-Entry 'one@contoso.com'), (New-Entry 'two@contoso.com'), (New-Entry 'three@contoso.com'))
         $Response = Invoke-ExecOneDriveShortCut -Request (New-Request -Body $Body) -TriggerMetadata $null
 
-        $Response.StatusCode | Should -Be 200
+        $Response.StatusCode | Should -Be 207
         Should -Invoke New-CIPPOneDriveShortCut -Times 3 -Exactly
         $Results = @($Response.Body.Results)
         $Results.Count | Should -Be 4
@@ -78,6 +79,16 @@ Describe 'Invoke-ExecOneDriveShortCut' {
         $Results[0].resultText | Should -Match 'one@contoso.com'
     }
 
+    It 'passes shortcutName through, and an empty string when absent' {
+        $Named = New-Entry 'one@contoso.com'
+        $Named | Add-Member -NotePropertyName shortcutName -NotePropertyValue 'Team Docs'
+        $null = Invoke-ExecOneDriveShortCut -Request (New-Request -Body $Named) -TriggerMetadata $null
+        Should -Invoke New-CIPPOneDriveShortCut -Times 1 -ParameterFilter { $ShortcutName -eq 'Team Docs' }
+
+        $null = Invoke-ExecOneDriveShortCut -Request (New-Request -Body (New-Entry 'three@contoso.com')) -TriggerMetadata $null
+        Should -Invoke New-CIPPOneDriveShortCut -Times 1 -ParameterFilter { $Username -eq 'three@contoso.com' -and $ShortcutName -eq '' }
+    }
+
     It 'defaults a missing destination to root' {
         $Entry = New-Entry 'one@contoso.com'
         $Entry.destination = $null
@@ -102,5 +113,20 @@ Describe 'Invoke-ExecOneDriveShortCut' {
         $Response = Invoke-ExecOneDriveShortCut -Request (New-Request -Body $null) -TriggerMetadata $null
         $Response.StatusCode | Should -Be 400
         Should -Invoke New-CIPPOneDriveShortCut -Times 0
+    }
+
+    It 'targets <Name> from the library picker' -ForEach @(
+        @{ Name = 'the chosen library and folder'; Library = 'https://contoso.sharepoint.com/sites/Sales/Contracts'; Folder = '/2026/Q1/'; Expected = 'https://contoso.sharepoint.com/sites/Sales/Contracts/2026/Q1' }
+        @{ Name = 'the chosen library'; Library = 'https://contoso.sharepoint.com/sites/Sales/Contracts'; Folder = $null; Expected = 'https://contoso.sharepoint.com/sites/Sales/Contracts' }
+        @{ Name = 'the site default library when no library is chosen'; Library = $null; Folder = $null; Expected = 'https://contoso.sharepoint.com/sites/Sales' }
+    ) {
+        $Entry = New-Entry 'one@contoso.com'
+        $Entry.PSObject.Properties.Remove('siteUrl')
+        $Location = @{ site = @{ label = 'Sales'; value = 'https://contoso.sharepoint.com/sites/Sales' }; folder = $Folder }
+        if ($Library) { $Location.library = @{ label = 'Contracts'; value = $Library } }
+        $Entry | Add-Member -NotePropertyName location -NotePropertyValue ([pscustomobject]$Location)
+
+        Invoke-ExecOneDriveShortCut -Request (New-Request -Body @($Entry)) -TriggerMetadata $null | Out-Null
+        Should -Invoke New-CIPPOneDriveShortCut -Times 1 -Exactly -ParameterFilter { $URL -eq $Expected }
     }
 }

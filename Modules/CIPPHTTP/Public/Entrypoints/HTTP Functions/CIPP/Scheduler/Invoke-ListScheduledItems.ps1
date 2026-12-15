@@ -1,11 +1,11 @@
 function Invoke-ListScheduledItems {
     <#
     .FUNCTIONALITY
-        Entrypoint,AnyTenant
+        Entrypoint,AnyTenant,TenantGroup
     .ROLE
         CIPP.Scheduler.Read
     .DESCRIPTION
-        Lists scheduled tasks in CIPP, filterable by tenant or task ID. Returns task name, command, schedule, and last execution status.
+        Lists scheduled tasks in CIPP, filterable by tenant, task ID, task state, or reference. Returns task name, command, schedule, and last execution status.
     #>
     [CmdletBinding()]
     param($Request, $TriggerMetadata)
@@ -26,6 +26,10 @@ function Invoke-ListScheduledItems {
         $Name = $Request.Query.Name ?? $Request.Body.Name
         $Type = $Request.Query.Type ?? $Request.Body.Type
         $SearchTitle = $Request.query.SearchTitle ?? $Request.body.SearchTitle
+        # Only tasks whose Reference contains this text, case-insensitive with no wildcards (e.g. '[ID:1528]').
+        $Reference = $Request.Query.Reference ?? $Request.Body.Reference
+        # Only tasks in these states, comma-separated (e.g. 'Planned' or 'Planned,Running').
+        $TaskState = $Request.Query.TaskState ?? $Request.Body.TaskState
 
         if ($ShowHidden) {
             $ScheduledItemFilter.Add("(Hidden eq true or Hidden eq 'True')")
@@ -41,6 +45,18 @@ function Invoke-ListScheduledItems {
         if ($Type) {
             $SafeType = ConvertTo-CIPPODataFilterValue -Value $Type -Type String
             $ScheduledItemFilter.Add("Command eq '$SafeType'")
+        }
+
+        if ($TaskState) {
+            # Stored states are single title-case words (Planned, Running, Completed...) and storage
+            # compares case-sensitively, so normalise the casing rather than silently matching nothing.
+            $TextInfo = [System.Globalization.CultureInfo]::InvariantCulture.TextInfo
+            $StateClauses = foreach ($State in ($TaskState -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+                "TaskState eq '{0}'" -f (ConvertTo-CIPPODataFilterValue -Value $TextInfo.ToTitleCase($State.ToLowerInvariant()) -Type String)
+            }
+            if ($StateClauses) {
+                $ScheduledItemFilter.Add('({0})' -f ($StateClauses -join ' or '))
+            }
         }
     }
 
@@ -63,7 +79,7 @@ function Invoke-ListScheduledItems {
 
     $Filter = $ScheduledItemFilter -join ' and '
 
-    Write-Host "Filter: $Filter"
+    Write-Information "Filter: $Filter"
     $Table = Get-CIPPTable -TableName 'ScheduledTasks'
     $Tasks = Get-CIPPAzDataTableEntity @Table -Filter $Filter
     Write-Information "Retrieved $($Tasks.Count) scheduled tasks from storage."
@@ -72,6 +88,12 @@ function Invoke-ListScheduledItems {
     # both leading and trailing wildcards (e.g. '*Vacation*').
     if ($SearchTitle) {
         $Tasks = $Tasks | Where-Object { $_.Name -like $SearchTitle }
+    }
+
+    # Also client-side for the same reason. A plain substring match rather than -like, because
+    # references are typically ticket IDs in square brackets, which -like treats as a character set.
+    if ($Reference) {
+        $Tasks = $Tasks | Where-Object { $_.Reference -and ([string]$_.Reference).Contains([string]$Reference, [System.StringComparison]::OrdinalIgnoreCase) }
     }
 
     $AllowedTenants = Test-CIPPAccess -Request $Request -TenantList
@@ -113,10 +135,12 @@ function Invoke-ListScheduledItems {
                 $Task.Parameters.PSObject.Properties.Remove('Headers')
             }
         } else {
-            $Task | Add-Member -NotePropertyName Parameters -NotePropertyValue @{}
+            $Task.PSObject.Properties.Remove('Parameters')
+            $Task.PSObject.Properties.Add([psnoteproperty]::new('Parameters', @{}))
         }
         if (!$Task.Recurrence) {
-            $Task | Add-Member -NotePropertyName Recurrence -NotePropertyValue 'Once' -Force
+            $Task.PSObject.Properties.Remove('Recurrence')
+            $Task.PSObject.Properties.Add([psnoteproperty]::new('Recurrence', 'Once'))
         } elseif ($Task.Recurrence -eq 0 -or [string]::IsNullOrEmpty($Task.Recurrence)) {
             $Task.Recurrence = 'Once'
         }
@@ -138,7 +162,8 @@ function Invoke-ListScheduledItems {
                         value = $TenantGroupObject.value
                         type  = 'Group'
                     }
-                    $Task | Add-Member -NotePropertyName TenantGroupInfo -NotePropertyValue $TenantGroupForDisplay -Force
+                    $Task.PSObject.Properties.Remove('TenantGroupInfo')
+                    $Task.PSObject.Properties.Add([psnoteproperty]::new('TenantGroupInfo', $TenantGroupForDisplay))
                     # Update the tenant to show the group object for proper formatting
                     $Task.Tenant = $TenantGroupForDisplay
                 }
@@ -148,7 +173,8 @@ function Invoke-ListScheduledItems {
             }
         } else {
             if (!$Task.Tenant) {
-                $Task | Add-Member -NotePropertyName Tenant -NotePropertyValue 'None' -Force
+                $Task.PSObject.Properties.Remove('Tenant')
+                $Task.PSObject.Properties.Add([psnoteproperty]::new('Tenant', 'None'))
             } else {
                 $TenantValue = [string]$Task.Tenant
                 if ($TenantLookup.ContainsKey($TenantValue)) {
@@ -165,7 +191,8 @@ function Invoke-ListScheduledItems {
             try {
                 $TriggerObject = $Task.Trigger | ConvertFrom-Json -ErrorAction SilentlyContinue
                 if ($TriggerObject) {
-                    $Task | Add-Member -NotePropertyName Trigger -NotePropertyValue $TriggerObject -Force
+                    $Task.PSObject.Properties.Remove('Trigger')
+                    $Task.PSObject.Properties.Add([psnoteproperty]::new('Trigger', $TriggerObject))
                 }
             } catch {
                 Write-Warning "Failed to parse trigger information for task $($Task.RowKey): $($_.Exception.Message)"
